@@ -3,6 +3,7 @@ import { Deferred, Effect, Stream } from "effect"
 import { realpath } from "node:fs/promises"
 import { z } from "zod"
 import { LeanService } from "./service.ts"
+import { edit, finding } from "./simplify.ts"
 
 const str = z.string(), strings = str.array(), n = z.int().nonnegative()
 const profile = z.enum(["core", "radar", "mathlib", "project"])
@@ -18,6 +19,9 @@ const selection = { ...source, rev: revision.rev.optional() }
 const standalone = (v: { rev?: string; profile?: string; imports?: string[] }) =>
   v.rev === undefined || (v.profile === undefined && v.imports === undefined)
 const ownImports = { not: { anyOf: [{required:["rev","profile"]},{required:["rev","imports"]}] } }
+const oneSource = { oneOf: [{required:["rev"]},{required:["code"]}] }
+const exclusive = (v: {rev?: string; code?: string}) => (v.rev === undefined) !== (v.code === undefined)
+const order = n.array()
 const challenge = z.strictObject({ ...source, code: str, targets: strings.min(1) })
 const position = z.strictObject({ line: n, character: n })
 const point = z.object({ line: z.int(), character: n })
@@ -27,6 +31,7 @@ const evidence = z.object({
   status, scope: z.literal("exported-declarations"), rev: str, targets: strings, roots: strings, axioms: strings, diagnostics: strings,
   visited: n, holes: strings, kernels: strings, environment: str, policy: str, ms: n,
   exportHash: str.nullable(), challenge: str.nullable(), receipt: str.nullable(),
+  comparison: z.object({ receipt: str, exportHash: str, order: order.nullable(), reduced: strings }).nullable(),
   statements: z.array(z.object({ name: str, type: str }))
 })
 const specs = {
@@ -48,14 +53,27 @@ const specs = {
     output: z.object({ hits: z.array(z.object({ name: str, type: str, module: str, doc: str.nullable() })),
       next: n.nullable(), total: n })
   },
-  verify: {
-    description: "Fresh independent export audit of all declarations. Pass rev OR code. Optional configured challenge ID fixes theorem targets. Check status; only success yields receipt.",
-    input: z.strictObject({...selection,code:str.optional(),targets:strings.optional(),challenge:str.min(1).optional()})
+  simplify: {
+    description: "Find readability issues on a rev or inline code. Default clean tries shorter proof bodies; analyze only reports findings. Candidate is an untrusted draft: verify it against an original receipt.",
+    input: z.strictObject({...selection, code:str.optional(), target:str.min(1).optional(),
+      mode:z.enum(["analyze","clean"]).optional()})
       .refine(standalone,"Revision already determines imports")
-      .refine(v=>(v.rev===undefined)!==(v.code===undefined),"Pass either rev or code")
-      .refine(v=>v.challenge===undefined || v.targets===undefined,"Challenge determines targets")
-      .meta({allOf:[ownImports,{oneOf:[{required:["rev"]},{required:["code"]}]},
-        {not:{required:["targets","challenge"]}}]}),
+      .refine(exclusive,"Pass either rev or code").meta({allOf:[ownImports,oneSource]}),
+    output: z.object({rev:str, ok:z.boolean(), diagnostics:diagnostic.array(), warm:z.boolean(), ms:n,
+      findings:finding.array(), blocked:strings, redundantImports:strings,
+      candidate:z.object({rev:str, code:str, edits:edit.array()}).nullable()})
+  },
+  verify: {
+    description: "Audit rev OR code. Choose targets, trusted challenge ID, or against: original receipt (alpha-equivalence, leading lets/head beta in conclusions). For one original theorem, order lists all zero-based old binder indices in new order. Only a challenge can yield verified.",
+    input: z.strictObject({...selection,code:str.optional(),targets:strings.optional(),challenge:str.min(1).optional(),
+      against:str.min(1).optional(), order:order.optional()})
+      .refine(standalone,"Revision already determines imports")
+      .refine(exclusive,"Pass either rev or code")
+      .refine(v=>[v.challenge,v.targets,v.against].filter(x=>x!==undefined).length<=1,"Choose targets, challenge or against")
+      .refine(v=>v.order===undefined || v.against!==undefined,"A binder order requires an original receipt")
+      .meta({allOf:[ownImports,oneSource,
+        {not:{required:["targets","challenge"]}}, {not:{required:["targets","against"]}},
+        {not:{required:["challenge","against"]}}, {if:{required:["order"]},then:{required:["against"]}}]}),
     output: evidence
   },
   present: {
@@ -155,7 +173,7 @@ export default Plugin.define({
       })
     }))
     yield* ctx.tool.transform(editor => {
-      editor.namespace({ name: "lean", description: "Sandboxed Lean 4.36. check → inspect/search → verify → present. Revisions and receipts are scoped to an open session and directory." })
+      editor.namespace({ name: "lean", description: "Sandboxed Lean 4.36. check → inspect/search/simplify → verify → present. Revisions and receipts are scoped to an open session and directory." })
       for (const tool of tools) {
         if (editor.get(`lean_${tool.name}`)) throw Error(`Duplicate lean_${tool.name} registration`)
         editor.add(tool)

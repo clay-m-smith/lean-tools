@@ -7,17 +7,19 @@ import { digest, environment, local, pin, revision, root, type Revision, type So
 import { compile, run } from "./sandbox.ts"
 
 export type Challenge = Source & { targets: string[] }
-export type AuditInput = { targets?: string[]; challenge?: string }
+export type AuditInput = { targets?: string[]; challenge?: string; against?: string; order?: number[] }
 const allowed = ["propext", "Classical.choice", "Quot.sound"]
 const kernels = [["leanchecker", "--silent", "--from-export"], ["lean4lean", "--import"]]
 const inventory = z.object({ roots: z.array(z.string()), theorems: z.array(z.string()) })
 const report = z.object({ axioms: z.array(z.string()), visited: z.number().int().positive(), mismatch: z.string(),
+  matched: z.boolean(), reduced: z.array(z.string()),
   forbidden: z.array(z.string()), statements: z.array(z.object({ name: z.string(), type: z.string() })).min(1) })
 type Status = "verified" | "audited" | "incomplete" | "rejected"
 type Evidence = {
   status: Status; rev: string; targets: string[]; roots: string[]; axioms: string[]
   holes: string[]; diagnostics: string[]; kernels: string[]; visited: number
   environment: string; challenge: string | null; exportHash: string | null
+  comparison: { receipt: string; exportHash: string; order: number[] | null; reduced: string[] } | null
   policy: string; receipt: string | null; ms: number
   statements: {name: string; type: string}[]
   scope: "exported-declarations"
@@ -47,13 +49,14 @@ class Rejected extends Error {
   transient = false
 }
 
-async function build(base: string, kind: "solution" | "challenge", rev: Revision, signal: AbortSignal) {
+async function build(base: string, kind: "solution" | "challenge",
+    rev: Pick<Revision, "env" | "text" | "lines">, signal: AbortSignal, replay = false) {
   const work = join(base, `${kind}-build`)
   const clean = join(base, `${kind}-export`)
   await mkdir(work)
   await mkdir(clean)
   await writeFile(join(work, "Scratch.lean"), rev.text)
-  const result = await compile(rev.env, work, "Scratch.lean", join(clean, "Scratch.olean"), signal, kind === "solution")
+  const result = await compile(rev.env, work, "Scratch.lean", join(clean, "Scratch.olean"), signal, kind === "solution" || replay)
   let failed = false, transient = false
   const diagnostics = result.stderr.split("\n").filter(Boolean).map(line => {
     try {
@@ -80,7 +83,7 @@ async function build(base: string, kind: "solution" | "challenge", rev: Revision
 }
 
 export class Verifier {
-  #receipts = new Map<string, { evidence: Evidence; lean: string }>()
+  #receipts = new Map<string, { evidence: Evidence; source: Pick<Revision,"profile" | "text" | "lines"> }>()
   #challenges: Map<string, Challenge>
   #project: string
   constructor(project: string, challenges: Record<string, Challenge>) {
@@ -88,10 +91,14 @@ export class Verifier {
     this.#challenges = new Map(Object.entries(structuredClone(challenges)))
   }
 
-  async verify(rev: Revision, input: AuditInput, signal: AbortSignal): Promise<Evidence> {
+  async verify(source: Revision, request: AuditInput, signal: AbortSignal): Promise<Evidence> {
     const start = performance.now()
+    // Bind the compiler, comparison and eventual receipt to the same inputs,
+    // even when a direct caller reuses mutable request objects during an await.
+    const rev = structuredClone(source)
+    const input = structuredClone(request)
     const evidence: Evidence = {
-      status: "incomplete", rev: rev.rev, environment: rev.env.id, challenge: null,
+      status: "incomplete", rev: rev.rev, environment: rev.env.id, challenge: null, comparison: null,
       scope: "exported-declarations",
       policy: "", targets: [], roots: [], holes: [], diagnostics: [], kernels: [], statements: [],
       axioms: [], visited: 0, receipt: null, exportHash: null, ms: 0
@@ -104,32 +111,48 @@ export class Verifier {
       evidence.policy = await policyHash()
       const spec = input.challenge === undefined ? undefined : this.#challenges.get(input.challenge)
       if (input.challenge !== undefined && !spec) throw Error("Unknown trusted challenge")
-      if (spec && input.targets) throw Error("Challenge determines its own targets")
+      const original = input.against === undefined ? undefined : this.#receipts.get(input.against)
+      if (input.against !== undefined && !original) throw Error("Unknown, altered or expired Lean receipt")
+      if (Number(!!spec) + Number(!!original) + Number(!!input.targets) > 1)
+        throw Error("Choose just one of targets, challenge or against")
+      if (input.order && !original) throw Error("A binder order requires an original receipt")
+      const trusted = spec ? revision(this.#project, spec) : original && {
+        ...original.source, env: environment(this.#project, original.source.profile)
+      }
+      if (original && (original.evidence.policy !== evidence.policy ||
+          original.evidence.environment !== trusted?.env.id)) throw Error("Stale original policy or environment")
       const submitted = await build(base, "solution", rev, signal)
       evidence.diagnostics = submitted.diagnostics
       evidence.roots = submitted.roots
-      evidence.targets = [...(spec?.targets ?? input.targets ?? submitted.theorems)]
-      if (!evidence.targets.length || evidence.targets.some(t => !submitted.theorems.includes(t)))
-        throw new Rejected("Require nonempty theorem targets declared in this submission")
-      const trusted = spec && revision(this.#project, spec)
-      if (spec && trusted) {
-        evidence.challenge = digest(JSON.stringify([input.challenge, trusted.rev, spec.targets]))
-        const reference = await build(base, "challenge", trusted, signal)
-        if (spec.targets.some(t => !reference.theorems.includes(t)))
-          throw Error("Missing trusted challenge theorem")
+      evidence.targets = [...(spec?.targets ?? original?.evidence.targets ?? input.targets ?? submitted.theorems)]
+      if (!evidence.targets.length || new Set(evidence.targets).size !== evidence.targets.length ||
+          evidence.targets.some(t => !submitted.theorems.includes(t)))
+        throw new Rejected("Require distinct nonempty theorem targets declared in this submission")
+      if (trusted) {
+        if (spec && "rev" in trusted)
+          evidence.challenge = digest(JSON.stringify([input.challenge, trusted.rev, spec.targets]))
+        const reference = await build(base, "challenge", trusted, signal, !!original)
+        if (evidence.targets.some(t => !reference.theorems.includes(t))) throw Error("Missing reference theorem")
+        // Do not retain giant exports or trust re-elaboration of the same source.
+        // Require byte identity with what both kernels actually checked.
+        if (original && await hashFile(join(work, "challenge.ndjson")) !== original.evidence.exportHash)
+          throw Error("Original export could not be reproduced exactly")
       }
-      await writeFile(join(work, "audit.json"), JSON.stringify({ roots: evidence.roots, targets: evidence.targets }))
+      await writeFile(join(work, "audit.json"), JSON.stringify({
+        roots: evidence.roots, targets: evidence.targets, reference: !!trusted, receipt: !!original, order: input.order ?? null
+      }))
       // The checker processes see only exports, no project, candidate files or arbitrary plugins.
       const isolated = { id: rev.env.id, libs: [] }
       const audit = await run(isolated, ["/helpers/Audit"], signal, { work })
       if (audit.code) throw Error(`Dependency audit failed: ${audit.stderr}`)
-      const { axioms, mismatch, visited, statements, forbidden } = report.parse(JSON.parse(audit.stdout))
+      const { axioms, mismatch, matched, reduced, visited, statements, forbidden } = report.parse(JSON.parse(audit.stdout))
       evidence.axioms = axioms.sort()
       evidence.statements = statements
       evidence.visited = visited
       if (axioms.includes("sorryAx")) evidence.holes.push("sorryAx")
       if (forbidden.length) throw new Rejected(`Disallowed dependencies: ${forbidden.join(", ")}`)
       if (mismatch) throw new Rejected(mismatch)
+      if (matched !== !!trusted) throw Error("Missing or unexpected statement comparison")
       const path = "solution.ndjson"
       evidence.exportHash = await hashFile(join(work, path))
       for (const kernel of kernels) {
@@ -141,6 +164,9 @@ export class Verifier {
         if (environment(this.#project, input.profile).id !== input.env.id) throw Error("Stale environment")
       signal.throwIfAborted()
       evidence.status = spec ? "verified" : "audited"
+      if (original) evidence.comparison = {
+        receipt: input.against!, exportHash: original.evidence.exportHash!, order: input.order ?? null, reduced
+      }
       evidence.receipt = digest(randomUUID() + JSON.stringify(evidence))
     } catch (e) {
       signal.throwIfAborted()
@@ -152,20 +178,25 @@ export class Verifier {
     }
     signal.throwIfAborted()
     evidence.ms = Math.round(performance.now() - start)
-    if (evidence.receipt) this.#receipts.set(evidence.receipt, { evidence: structuredClone(evidence), lean: rev.text })
+    if (evidence.receipt) this.#receipts.set(evidence.receipt, {
+      evidence: structuredClone(evidence), source: { text: rev.text, lines: rev.lines, profile: rev.profile }
+    })
     return evidence
   }
 
   present({ receipt, summary, latex }: { receipt: string; summary?: string; latex?: string }) {
     const record = this.#receipts.get(receipt)
     if (!record) throw Error("Unknown, altered or expired Lean receipt")
-    const { lean, evidence: e } = record
+    const { source: { text: lean }, evidence: e } = record
     const fence = "`".repeat([...lean.matchAll(/`+/g)].reduce((n,m) => Math.max(n,m[0].length+1),3))
     const escape = (s: string) => s.replace(/[\\`*_{}[\]()<>#+!|~$]/g, "\\$&").replace(/\s+/g, " ")
     const markdown = [
       `**Lean 4.36.0 · ${e.status}** — ${e.targets.map(escape).join(", ")}`,
       `${e.kernels.join(" + ")} · ${e.visited} exported declarations checked · no admitted dependencies`,
-      `Axioms: ${e.axioms.join(", ") || "none"} · ${e.challenge ? `matched challenge \`${e.challenge}\`` : "no independent statement comparison"}`,
+      `Axioms: ${e.axioms.join(", ") || "none"} · ${e.challenge ? `matched challenge \`${e.challenge}\`` : "no independent challenge"}`,
+      ...(e.comparison ? [`Matched original receipt \`${e.comparison.receipt}\` (export \`${e.comparison.exportHash}\`) · ` +
+        (e.comparison.order ? `binder order [${e.comparison.order.join(", ")}]` : "original binder order") +
+        (e.comparison.reduced.length ? ` · conclusion β/ζ reduction: ${e.comparison.reduced.map(escape).join(", ")}` : " · α-equivalence")] : []),
       `Revision: \`${e.rev}\` · environment: \`${e.environment}\` · policy: \`${e.policy}\``,
       `Checked export: \`${e.exportHash}\` · kernel types in \`evidence.statements\``,
       `**Submitted source** (for reference; not a source-to-export attestation)\n\n${fence}lean\n${lean}${fence}`,

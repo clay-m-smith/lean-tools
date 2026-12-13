@@ -46,7 +46,12 @@ test("a stopped, moved or unloaded call cannot start work on another project", a
   await assert.rejects(call(AbortSignal.abort()))
   for (const [tool,input] of [
     ["verify",{}],["verify",{rev:"r",code:""}],["verify",{rev:"r",profile:"project"}],
-    ["verify",{rev:"r",targets:["x"],challenge:"c"}],["search",{rev:"",query:"Nat"}]
+    ["verify",{rev:"r",targets:["x"],challenge:"c"}],
+    ["verify",{rev:"r",against:"original",targets:["x"]}],
+    ["verify",{rev:"r",against:"original",challenge:"c"}],["verify",{rev:"r",order:[0]}],
+    ["simplify",{}],["simplify",{rev:""}],["simplify",{rev:"r",code:"example : True := trivial"}],
+    ["simplify",{rev:"r",profile:"core"}],["simplify",{rev:"r",imports:["Init"]}],
+    ["search",{rev:"",query:"Nat"}]
   ] as const) {
     await assert.rejects(Effect.runPromise(tools.get(tool)!.execute(input,{} as Tool.Context)))
   }

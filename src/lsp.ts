@@ -1,7 +1,8 @@
 import { Transport } from "./transport.ts"
 import { spawnLean, finished } from "./sandbox.ts"
 import { capacity } from "./capacity.ts"
-import type { Revision } from "./environment.ts"
+import { profiles, type Revision } from "./environment.ts"
+import { readability, simplifyProofs, type SimplifyOptions } from "./simplify.ts"
 
 export type Position = { line: number; character: number }
 type Range = { start: Position; end: Position }
@@ -12,6 +13,13 @@ export type Query = { query: string; by?: "exact" | "name" | "type"; cursor?: nu
 
 const uri = "file:///work/Scratch.lean"
 const textDocument = { uri }
+function diagnosticsFor(rev: Revision, ds: Diagnostic[]) {
+  const adjust = (p: Position) => ({ ...p, line: p.line - rev.lines })
+  return ds.map(({ message, severity, range }) => ({
+    message, severity, range: { start: adjust(range.start), end: adjust(range.end) }
+  }))
+}
+
 function outline(nodes: SymbolInfo[]): string[] {
   return nodes.flatMap(node => [node.name, ...outline(node.children ?? [])])
 }
@@ -32,7 +40,7 @@ class Document {
   constructor(rev: Revision) {
     this.key = rev.key
     this.profile = rev.profile
-    const child = spawnLean(rev.env, ["lean", "--server", "--plugin=/helpers/Search.so",
+    const child = spawnLean(rev.env, ["lean", "--server", "--plugin=/helpers/Search.so", "--plugin=/helpers/Readability.so",
       "-Dserver.reportDelayMs=0"], {protocol:true})
     this.exit = finished(child)
     this.transport = new Transport(child, (method, params) => {
@@ -124,12 +132,36 @@ export class Workers {
       const ds = await doc.load(rev.text, signal)
       const symbols = await doc.transport.request<SymbolInfo[] | null>("textDocument/documentSymbol",
         { textDocument }, signal)
-      const adjust = (p: Position) => ({ ...p, line: p.line - rev.lines })
-      const diagnostics = ds.map(({ message, severity, range }) => ({
-        message, severity, range: { start: adjust(range.start), end: adjust(range.end) }
-      }))
+      const diagnostics = diagnosticsFor(rev, ds)
       return { rev: rev.rev, ok: !ds.some(d => d.severity === 1), diagnostics,
         declarations: outline(symbols ?? []), warm, ms: Math.round(performance.now() - start) }
+    })
+  }
+
+  async simplify(rev: Revision, options: SimplifyOptions, signal: AbortSignal) {
+    const start = performance.now()
+    return this.#use(rev, signal, async (doc, warm) => {
+      const ds = await doc.load(rev.text, signal)
+      const diagnostics = diagnosticsFor(rev, ds)
+      const ok = !ds.some(d => d.severity === 1)
+      const profileImports = profiles[rev.profile]
+      const analyze = async (extras: string[] = []) => readability.parse(
+        await doc.transport.request("$/leanTools/readability", { textDocument, profileImports, extraImports: extras }, signal))
+      // Keep every speculative change and its probes inside this one lease.
+      // Failure/abort disposes the document, never leaving a half-loaded edit.
+      const { findings, blocked, redundantImports, edits, edited } = ok
+        ? await simplifyProofs(rev, options, await analyze(rev.extraImports), async text => {
+          const errors = (await doc.load(text, signal)).filter(d => d.severity === 1)
+          return errors.length ? errors.map(d => d.range) : analyze()
+        })
+        : { findings: [], blocked: ["Fix elaboration errors first"], redundantImports: [], edits: [], edited: null }
+      const candidate = edited && {
+        rev: edited.rev, code: edited.text.slice(edited.prefix.length, -1), edits
+      }
+      // Keep the selected draft warm, not the last failed trial.
+      if (doc.text !== (edited ?? rev).text) await doc.load((edited ?? rev).text, signal)
+      return { edited, result: { rev: rev.rev, ok, diagnostics, warm,
+        ms: Math.round(performance.now() - start), findings, blocked, redundantImports, candidate } }
     })
   }
 

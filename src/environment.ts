@@ -91,5 +91,11 @@ export function revision(project: string, input: Source) {
   const prefix = imports.map(m => `import ${m}\n`).join("")
   const text = prefix + input.code.replaceAll("\r\n", "\n") + "\n"
   const key = digest(JSON.stringify([env.id, imports]))
-  return { env, profile, prefix, key, text, lines: imports.length, rev: digest(key + text) }
+  const extraImports = imports.slice(profiles[profile].length)
+  return { env, profile, prefix, key, text, extraImports, lines: imports.length, rev: digest(key + text) }
+}
+
+// A proof edit changes neither the imports nor the dependency snapshot.
+export function withText(original: Revision, text: string): Revision {
+  return { ...original, text, rev: digest(original.key + text) }
 }

@@ -10,14 +10,14 @@ const single = `return await ${check}`
 const triple = `return await Promise.all([${check},${check},${check}])`
 
 const report = await withServer(async ({client:c,create,execute,start,tree,cwd})=>{
-  const prompts = async (s,n=1,path=cwd) => {
+  const prompts = async (s,n=1,path=cwd,action='lean_check') => {
     const batch = await until(async()=>{
       const requests = await c.permission.list(s)
       return requests.length === n && requests
     },`${n} simultaneous permission requests`)
     for (const r of batch) {
       assert.equal(r.sessionID,s.sessionID)
-      assert.equal(r.action,'lean_check')
+      assert.equal(r.action,action)
       assert.equal(r.source.type,'tool')
       assert.deepEqual(r.resources,[path])
       assert.deepEqual(r.save,path === cwd ? [path] : [])
@@ -32,11 +32,28 @@ const report = await withServer(async ({client:c,create,execute,start,tree,cwd})
   const invalid = await execute(s,`return (await Promise.allSettled([
     tools.lean.verify({rev:"r",code:""}),
     tools.lean.verify({rev:"r",challenge:"policy",targets:["policy"]}),
+    tools.lean.verify({rev:"r",against:"original",targets:["policy"]}),
+    tools.lean.verify({rev:"r",against:"original",challenge:"policy"}),
+    tools.lean.verify({rev:"r",order:[0]}),
+    tools.lean.simplify({}),
+    tools.lean.simplify({rev:"r",code:"theorem x : True := trivial"}),
+    tools.lean.simplify({rev:"r",profile:"core"}),
+    tools.lean.simplify({rev:"r",imports:["Init"]}),
     tools.lean.search({rev:"r",query:"Nat",profile:"core"})
   ])).map(r=>r.status)`)
-  assert.deepEqual(invalid,['rejected','rejected','rejected'])
+  assert.deepEqual(invalid,Array(10).fill('rejected'))
   await empty(s)
   assert.equal(tree.sample().lean,0)
+  // A revision still needs its own approval after a one-shot inline call.
+  const simplify = await start(s,`return await tools.lean.simplify({code:"theorem tidy : True := by trivial"})`)
+  await reply(s,(await prompts(s,1,cwd,'lean_simplify'))[0],'once')
+  const tidy = result(await simplify())
+  assert.ok(tidy.ok && tidy.rev)
+  const retry = await start(s,`return await tools.lean.simplify({rev:${JSON.stringify(tidy.rev)}})`)
+  await reply(s,(await prompts(s,1,cwd,'lean_simplify'))[0],'reject')
+  assert.deepEqual((await retry()).metadata.toolCalls.map(call=>call.status),['error'])
+  await empty(s)
+  assert.equal((await c.permission.saved.list()).length,0)
   const first = await start(s,single)
   await reply(s,(await prompts(s))[0],'once')
   assert.ok(result(await first()).ok)
@@ -126,6 +143,7 @@ const report = await withServer(async ({client:c,create,execute,start,tree,cwd})
   assert.ok(stopped.status==='error'||stopped.metadata?.error)
   const unloaded = await clean(tree)
   return {invalidBeforeAsk:invalid.length,once:true,parallel:3,always:true,denied:true,cancelled:3,otherSession:true,
+    simplify:{once:true,denied:true},
     wildcardSaved:false,backslashRefused:true,archived:archived.lean,removed:removed.lean,moved:moved.lean,
     pendingOnUnload:3,unloaded:unloaded.lean}
 })

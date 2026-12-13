@@ -25,7 +25,26 @@ for (const profile of profiles) {
     if (!c.warm) throw Error("Unexpected worker restart")
     edits.push(c.ms)
   }
+  // Measure separately to keep the 120-edit workload comparable.
+  const analyze=[], clean=[]
+  for (let i=0;i<n;i++) {
+    const source=`theorem warm (n : Nat) : n + ${i} = n + ${i} := by\n  have x_1 := Eq.refl n\n  skip\n  rfl`
+    const c=await lean.check({profile,code:source})
+    if (!c.warm || !c.ok) throw Error(JSON.stringify(c))
+    let start=Date.now()
+    const review=await lean.simplify({rev:c.rev,mode:"analyze"})
+    analyze.push(Date.now()-start)
+    if (!review.warm || !review.ok || review.candidate || !review.findings.some(f=>f.kind==="generatedName"))
+      throw Error(JSON.stringify(review))
+    start=Date.now()
+    const draft=await lean.simplify({rev:c.rev})
+    clean.push(Date.now()-start)
+    if (!draft.ok || !draft.warm || !draft.candidate || draft.rev===draft.candidate.rev ||
+        !/by\s+rfl$/.test(draft.candidate.code))
+      throw Error(JSON.stringify(draft))
+  }
   results.push({profile,coldMs:cold.ms,coldWorkerMs:cold.worker,n,
-    p50Ms:quantile(edits,.5),p95Ms:quantile(edits,.95),maxMs:Math.max(...edits),edits})
+    p50Ms:quantile(edits,.5),p95Ms:quantile(edits,.95),maxMs:Math.max(...edits),edits,
+    analyze,clean,analyzeP95:quantile(analyze,.95),cleanP95:quantile(clean,.95)})
 }
 return {results}

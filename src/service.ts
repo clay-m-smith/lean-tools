@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs"
 import { environment, revision, type Revision, type Source } from "./environment.ts"
 import { Workers, type Position, type Query } from "./lsp.ts"
+import type { SimplifyOptions } from "./simplify.ts"
 import { Verifier, type AuditInput, type Challenge } from "./verify.ts"
 import { capacity } from "./capacity.ts"
 
@@ -67,14 +68,38 @@ export class LeanService {
       return hits
     })
   }
+  #resolve(input: Partial<Source> & { rev?: string }) {
+    if ((input.rev === undefined) === (input.code === undefined)) throw Error("Pass either rev or code")
+    if (input.rev !== undefined && (input.profile !== undefined || input.imports !== undefined))
+      throw Error("Revision already determines imports")
+    return input.rev !== undefined ? this.#existing(input.rev) :
+      revision(this.#project, { code: input.code!, profile: input.profile, imports: input.imports })
+  }
+  simplify(input: Partial<Source> & SimplifyOptions & { rev?: string }, signal?: AbortSignal) {
+    return this.#run(signal, async s => {
+      const rev = this.#resolve(input)
+      const { result, edited } = await this.#workers.simplify(rev, { target: input.target, mode: input.mode }, s)
+      s.throwIfAborted()
+      this.#fresh(rev)
+      this.#revisions.set(rev.rev, rev)
+      if (edited) this.#revisions.set(edited.rev, edited)
+      return result
+    })
+  }
   verify(input: Partial<Source> & AuditInput & { rev?: string }, signal?: AbortSignal) {
-    return this.#run(signal, s => {
-      if ((input.rev === undefined) === (input.code === undefined)) throw Error("Pass either rev or code")
-      if (input.rev !== undefined && (input.profile || input.imports)) throw Error("Revision already determines imports")
-      const rev = input.rev !== undefined ? this.#existing(input.rev) :
-        revision(this.#project, { code: input.code!, profile: input.profile, imports: input.imports })
-      const audit = {challenge:input.challenge, targets:input.targets?.slice()}
-      return capacity.run(s, () => this.#verifier.verify(rev, audit, s))
+    return this.#run(signal, async s => {
+      const rev = this.#resolve(input)
+      const audit = {challenge:input.challenge, targets:input.targets?.slice(),
+        against:input.against, order:input.order?.slice()}
+      const evidence = await capacity.run(s, () => this.#verifier.verify(rev, audit, s))
+      s.throwIfAborted()
+      // Successful inline verification is also an entry point: the returned
+      // revision must be usable without first resubmitting the source to check.
+      if (evidence.receipt) {
+        this.#fresh(rev)
+        this.#revisions.set(rev.rev, rev)
+      }
+      return evidence
     })
   }
   present(input: Parameters<Verifier["present"]>[0], signal?: AbortSignal) {

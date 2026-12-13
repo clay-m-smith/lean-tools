@@ -71,6 +71,10 @@ export function spawnLean(env: Environment, cmd: string[], access: Access = {}) 
   })
   if (access.work) args.push("--ro-bind", access.work, "/work")
   else args.push("--size", size, "--tmpfs", "/work")
+  // Interactive versions, including rejected simplification trials, share a
+  // worker. They must not leave files for the next version. Fresh compiler
+  // sandboxes still need their own writable /tmp for the module artifact.
+  if (access.protocol) args.push("--remount-ro", "/tmp", "--remount-ro", "/dev/shm", "--remount-ro", "/work")
   args.push("--remount-ro", "/", "--chdir", "/work", "--setenv", "LEAN_PATH", ["/lean/lib/lean", "/work", ...paths].join(":"))
   const cleanup = () => { if (copy) rmSync(copy, { recursive: true, force: true }) }
   try {

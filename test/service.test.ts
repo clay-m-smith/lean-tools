@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
-import { watch } from "node:fs"
+import { channel } from "node:diagnostics_channel"
 import { EventEmitter } from "node:events"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { createServer } from "node:net"
@@ -104,16 +104,18 @@ test("cancelling a running cold verifier cannot issue a receipt", async t => {
   const s = new LeanService(process.cwd())
   t.after(() => s.close())
   const controller = new AbortController()
-  // Observe the fresh build's output, rather than racing a guessed duration.
-  const watcher = watch(local, (_, dir) => {
-    if (!dir?.startsWith("audit-")) return
-    watcher.close()
-    const build = watch(join(local,dir), {recursive:true}, (_, file) => {
-      if (file?.endsWith("solution-export/Scratch.olean")) controller.abort()
+  // Observe this process's actual compiler launch. Other test files audit
+  // concurrently and may create or remove unrelated .local/audit-* paths.
+  const launches = channel("child_process")
+  const observe = (event: unknown) => {
+    const child = (event as {process: ChildProcessWithoutNullStreams}).process
+    child.once("spawn", () => {
+      if (child.spawnargs.includes("compile") && child.spawnargs.includes("Scratch.lean"))
+        controller.abort()
     })
-    t.after(() => build.close())
-  })
-  t.after(() => watcher.close())
+  }
+  launches.subscribe(observe)
+  t.after(() => { launches.unsubscribe(observe) })
   const verifying = s.verify({code:`#eval IO.sleep 30000\n${clean}`},controller.signal)
   await assert.rejects(verifying,{name:"AbortError"})
 })
@@ -174,6 +176,10 @@ test("actually reproduce lean4#15226 on imports and reject the hidden dependency
   assert.equal(hidden.status,"rejected",JSON.stringify(hidden))
   assert.deepEqual(hidden.holes,["transient sorryAx"])
   assert.equal(hidden.receipt,null)
+  const illicit = await transient("example : ∃ n : Nat, n = n := usesChoice")
+  assert.equal(illicit.status,"rejected",JSON.stringify(illicit))
+  assert.equal(illicit.receipt,null)
+  assert.match(illicit.diagnostics.join(" "),/forbidden axiom illicit/)
   assert.equal((await transient("example : True := Gap.clean")).status,"audited")
   await writeFile(join(work,"Trap.olean"),"changed")
   await assert.rejects(s.verify({rev:check.rev}),/Stale/)

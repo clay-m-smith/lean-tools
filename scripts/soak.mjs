@@ -42,6 +42,11 @@ async function branches(lean,{profile,imports,round,edits,lemma}) {
   }
   const late = await Promise.all(fork.map(({rev})=>timed('inspect',{rev,at})))
   if (!late.every(([p],i)=>p.goals?.some(g=>g.includes(String(base+i+1))))) throw Error('stale delayed probe')
+  const cleaned = await Promise.all([1,2].map(i=>timed('simplify',{profile,imports,
+    code:`theorem branch (n : Nat) : n + ${base+i} = n + ${base+i} := by\n  skip\n  rfl`})))
+  if (!cleaned.every((r,i)=>r.candidate && r.candidate.code.includes(`+ ${base+i+1} =`) &&
+      !r.candidate.code.includes('skip') && r.rev!==r.candidate.rev))
+    throw Error('crossed simplification branches: '+JSON.stringify(cleaned))
   return {profile,timings,distinct:revisions.size}
 }
 
@@ -80,7 +85,7 @@ const report = await withServer(async ({client,tree,create,execute,cwd})=>{
   const sessions = await Promise.all(Array.from({length:6},()=>create()))
   const stages = {}
   const ready = await Promise.all(sessions.map(s=>execute(s,'return {ready:search({namespace:"lean"}).items.length}')))
-  assert.ok(ready.every(r=>r.ready===5))
+  assert.ok(ready.every(r=>r.ready===6))
   stages.ready = snapshot(tree.sample())
   // Inspect actual decoding, not the raw inputs recorded in toolCalls.
   const bound = await execute(sessions[0],`
@@ -140,22 +145,26 @@ const report = await withServer(async ({client,tree,create,execute,cwd})=>{
   await rebuildReward(cwd,lib)
   const invalidated = await execute(sessions[1],`
     const rev = ${JSON.stringify(stale.rev)}
-    const [old,foreign] = await Promise.allSettled([
+    const [old,foreign,staleEdit] = await Promise.allSettled([
       tools.lean.inspect({rev,at:[{line:0,character:0}]}),
-      tools.lean.present({receipt:${JSON.stringify(verified[0].receipt)}})])
+      tools.lean.present({receipt:${JSON.stringify(verified[0].receipt)}}),
+      tools.lean.simplify({rev})])
     const next = await tools.lean.check({profile:"project",imports:["Lab.Bellman"],
       code:"theorem policy (n : Nat) : n + 0 = n := by rfl"})
     const added = await tools.lean.search({rev:next.rev,query:"Lab.newRevision",by:"exact"})
+    const replay=await tools.lean.verify({rev:next.rev,against:${JSON.stringify(stale.receipt)}})
     return {stale:old.status==="rejected" && /stale/i.test(String(old.reason)),
+      staleEdit:staleEdit.status==="rejected" && /stale/i.test(String(staleEdit.reason)),
+      staleReceipt:replay.status==="incomplete" && !replay.receipt && !replay.comparison && /stale/i.test(replay.diagnostics[0]),
       foreign:foreign.status==="rejected" && /receipt/i.test(String(foreign.reason)),
       fresh:next.ok && next.rev!==rev && added.hits[0]?.module==="Lab.Reward"}`)
-  assert.deepEqual(invalidated,{stale:true,foreign:true,fresh:true})
+  assert.deepEqual(invalidated,{stale:true,staleEdit:true,staleReceipt:true,foreign:true,fresh:true})
   const timings = samples.flatMap(s=>s.timings.map(([op,ms,warm])=>({profile:s.profile,op,ms,warm})))
   const latency = {}
-  for(const op of ['check','inspect','search','verify','present'])
+  for(const op of ['check','inspect','search','simplify','verify','present'])
     latency[op] = stats(timings.filter(t=>t.op===op).map(t=>t.ms))
   for(const p of profiles) latency[p] = stats(timings.filter(t=>t.profile===p && t.op==='check').map(t=>t.ms))
-  for(const warm of [true,false]) latency[warm?'warm':'cold'] = stats(timings.filter(t=>t.warm===warm).map(t=>t.ms))
+  for(const warm of [true,false]) latency[warm?'warm':'cold'] = stats(timings.filter(t=>t.op==='check' && t.warm===warm).map(t=>t.ms))
   await Promise.all(sessions.map(s=>client.session.remove(s)))
   stages.removed = snapshot(await clean(tree))
   // Repeat create/use/delete on the same server. Detect steady FD growth
@@ -173,7 +182,7 @@ const report = await withServer(async ({client,tree,create,execute,cwd})=>{
   await client.location.reload()
   stages.unloaded = snapshot(await clean(tree))
   return {sessions:6,burst:16,distinct:samples.reduce((n,s)=>n+(s.distinct??0),0),library,
-    iterative:iterative.map(r=>[r.name,r.status]),invalidated,latency,stages,fds,
+    iterative:iterative.map(r=>[r.name,r.status,r.tidy]),invalidated,latency,stages,fds,
     observedChildren:tree.seen,peak:tree.peak,timings}
 },challenges)
 console.log(JSON.stringify(report))

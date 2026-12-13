@@ -1,27 +1,29 @@
 # Lean Tools
 
-An [OpenCode V2 plugin](https://opencode.ai/docs/build/plugins/effect) for Lean 4. Check a proof as you write it, inspect goals, search Mathlib, and independently verify the result in Code Mode.
+An [OpenCode V2 plugin](https://opencode.ai/docs/build/plugins/effect) for Lean 4. Check a proof, inspect goals, search Mathlib, simplify a draft, and independently verify and present the result in Code Mode.
 
 ## Code Mode
 
-This example proves that a sum of two real squares is nonnegative. It inspects the goal and looks up `sq_nonneg` in parallel on the same revision.
+This example shortens a proof that a sum of squares is nonnegative, then checks that the statement stayed the same.
 
 ```js
 const c = await tools.lean.check({
   profile: "radar",
-  code: "theorem energy (i q : ℝ) : 0 ≤ i^2 + q^2 := by\n  positivity"
+  code: `theorem energy (i q : ℝ) : 0 ≤ i^2 + q^2 := by
+  exact add_nonneg (sq_nonneg _) (sq_nonneg _)`
 })
-const [goals, related] = await Promise.all([
-  tools.lean.inspect({rev: c.rev, at: [{line: 1, character: 2}]}),
-  tools.lean.search({rev: c.rev, by: "exact", query: "sq_nonneg"})
+if (!c.ok) return c.diagnostics
+const [draft, original] = await Promise.all([
+  tools.lean.simplify({rev: c.rev}),
+  tools.lean.verify({rev: c.rev, targets: ["energy"]})
 ])
-if (!c.ok) return {diagnostics: c.diagnostics, goals, related}
-const proof = await tools.lean.verify({rev: c.rev, targets: ["energy"]})
+if (!original.receipt || !draft.candidate) return {draft, original}
+const proof = await tools.lean.verify({rev: draft.candidate.rev, against: original.receipt})
 if (!proof.receipt) return proof
 return await tools.lean.present({receipt: proof.receipt, latex: "0 \\le i^2+q^2"})
 ```
 
-The result is `audited`. A `verified` result also requires a separately configured challenge.
+`simplify` proposes `by positivity` on a new revision. Use `mode: "analyze"` for findings alone. Matching a receipt yields `audited`; only a separately configured challenge can yield `verified`. See [what counts as a match](TESTING.md#simplification-and-statement-matching).
 
 ## Install
 

@@ -8,7 +8,7 @@ for name in Export Audit; do
   leanc -O3 -o ".local/$name.new" ".local/$name.c" -lLake -lLeanExport
   mv ".local/$name.new" ".local/bin/$name"
 done
-for name in Admissions Search; do
+for name in Admissions Search Readability; do
   lean -R lean -c ".local/$name.c" "lean/$name.lean"
   # Resolve Lake.Check.Util from the pinned archive, not the host linker path.
   leanc -shared -fPIC -DLEAN_EXPORTING -O3 -o ".local/$name.new" ".local/$name.c" -lLake

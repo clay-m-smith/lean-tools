@@ -151,5 +151,18 @@ const receipt = proof.receipt
 const view = await run("present", () => tools.lean.present({receipt, summary}))
 must(view.status === "verified" && view.evidence.receipt === receipt && view.evidence.rev === rev &&
   view.lean.includes(code) && view.markdown.includes(name), "receipt/source mismatch", view)
-return {name, profile, status: view.status, receipt, rev, steps}`
+const noisy = code.replace(":= by\\n",":= by\\n  have x_1 : True := by trivial\\n  skip\\n")
+const tidy = await run("simplify", () => tools.lean.simplify({profile,imports,code:noisy,target:name}))
+const candidate = tidy.candidate
+must(tidy.ok && candidate && candidate.rev!==tidy.rev && candidate.code.length < noisy.length && !candidate.code.includes("have x_1") &&
+  tidy.findings.some(f=>f.kind==="deadHave"), "expected a shorter proof", tidy)
+const refactor = await run("verify", () => tools.lean.verify({rev:candidate.rev,against:receipt}))
+must(refactor.status==="audited" && refactor.rev===candidate.rev && refactor.receipt && refactor.receipt!==receipt &&
+  refactor.comparison?.receipt===receipt && refactor.comparison.exportHash===proof.exportHash && refactor.kernels.length===2,
+  "statement drift",refactor)
+const shown = await run("present", () => tools.lean.present({receipt:refactor.receipt}))
+must(shown.evidence.rev===candidate.rev && shown.evidence.receipt===refactor.receipt &&
+  shown.lean.endsWith("\\n"+candidate.code+"\\n"), "wrong candidate source",shown)
+return {name, profile, status: view.status, receipt, rev, steps,
+  tidy:{before:noisy.length,after:candidate.code.length,ms:tidy.ms,comparisonMs:refactor.ms}}`
 }

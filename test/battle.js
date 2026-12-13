@@ -1,8 +1,22 @@
 /*RADAR_FIXTURES*/
 const catalog = search({namespace: "lean"})
-if (catalog.items.length !== 5) throw Error(JSON.stringify(catalog))
+if (catalog.items.length !== 6 || !catalog.items.some(t => t.path === "tools.lean.simplify"))
+  throw Error(JSON.stringify(catalog))
 const lean = tools.lean
 const must = (cond, detail) => { if (!cond) throw Error(JSON.stringify(detail)) }
+// A statement match alone could also be obtained by resubmitting the noisy
+// original. Check which revision and source the new receipt actually records.
+const compareDraft = async ({rev,candidate}, original) => {
+  must(candidate.rev !== rev, candidate)
+  const audit = await lean.verify({rev:candidate.rev,against:original.receipt})
+  must(audit.status==="audited" && audit.rev===candidate.rev && audit.receipt &&
+    audit.receipt!==original.receipt && audit.comparison?.receipt===original.receipt &&
+    audit.comparison.exportHash===original.exportHash && audit.kernels.length===2, audit)
+  const shown = await lean.present({receipt:audit.receipt})
+  must(shown.evidence.rev===candidate.rev && shown.evidence.receipt===audit.receipt &&
+    shown.lean.endsWith("\n"+candidate.code+"\n"), shown)
+  return audit
+}
 const names = ["posterior", "trace", "power"]
 const results = []
 let repaired
@@ -41,8 +55,15 @@ for (let i = 0; i < formulas.length; ++i) {
   const p = await lean.present({receipt: evidence.receipt, summary: f.summary, latex: f.latex})
   must(p.status === "verified" && p.lean.includes(f.code) && p.evidence.receipt === evidence.receipt &&
     p.latex === f.latex && p.markdown.includes(f.name), p)
+  // Exercise the full real proof, not a synthetic proof of a different goal.
+  const noisy = code.replace(":= by\n", ":= by\n  have x_1 : True := by trivial\n  skip\n")
+  const draft = await lean.simplify({profile:"radar", code:noisy, target:f.name})
+  must(draft.ok && draft.candidate && draft.candidate.code.length < noisy.length &&
+    !draft.candidate.code.includes("have x_1") && draft.findings.some(r=>r.kind==="deadHave"),draft)
+  const equivalent = await compareDraft(draft,evidence)
   results.push({name:f.name, warm:c.warm, checkMs:c.ms, verifyMs:evidence.ms, visited:evidence.visited,
-    axioms:evidence.axioms, lemma:lemma.hits[0].name, status:p.status, receipt:evidence.receipt})
+    axioms:evidence.axioms, lemma:lemma.hits[0].name, status:p.status, receipt:evidence.receipt,
+    before:noisy.length, after:draft.candidate.code.length, cleanMs:draft.ms, comparisonMs:equivalent.ms})
 }
 const [a, b] = await Promise.all([
   lean.check({code:"theorem branch : True := by trivial"}),
@@ -53,4 +74,29 @@ const admitted = await lean.verify({code:"theorem hole : False := by sorry"})
 must(admitted.status === "rejected" && admitted.axioms.includes("sorryAx") && !admitted.receipt, admitted)
 const [forged] = await Promise.allSettled([lean.present({receipt:results[0].receipt+"0"})])
 must(forged.status === "rejected", forged)
-return {results, passed: results.length, repaired, isolated:true, admitted:admitted.status, tampered:forged.status}
+const alien = `theorem energy (x_1 y : ℝ) (spare : y < x_1) : 0 ≤ y^2 + x_1^2 := by
+  have «aux✝» : 0 ≤ y^2 := sq_nonneg _
+  have wasted := «aux✝»
+  rw [add_comm]
+  rw [add_comm]
+  exact add_nonneg (sq_nonneg _) (sq_nonneg _)`
+// No prior check or simplify of this source: verification must publish its rev.
+const original = await lean.verify({code:alien,profile:"radar"})
+must(original.status==="audited" && original.receipt, original)
+const draft = await lean.simplify({rev:original.rev})
+const kinds = draft.findings.map(f=>f.kind)
+must(draft.candidate?.code.endsWith("by positivity") &&
+  ["unusedHypothesis","generatedName","deadHave","redundantTactic","binderOrder"].every(k=>kinds.includes(k)), draft)
+const automatic = await compareDraft(draft,original)
+const human = `theorem energy (i q : ℝ) (h : i < q) : 0 ≤ i^2 + q^2 := by positivity`
+const same = await lean.verify({code:human,profile:"radar",against:original.receipt,order:[1,0,2]})
+must(same.status==="audited" && same.comparison?.receipt===original.receipt &&
+  same.comparison.order.join()==="1,0,2" && same.kernels.length===2, same)
+const rendered = await lean.present({receipt:same.receipt})
+must(rendered.lean.includes(human) && rendered.evidence.comparison?.receipt===original.receipt, rendered)
+const weakened = await lean.verify({code:human.replace("(h : i < q) ",""),profile:"radar",
+  against:original.receipt,order:[1,0]})
+must(weakened.status==="rejected" && !weakened.receipt && !weakened.comparison, weakened)
+return {results, passed: results.length, repaired, isolated:true, admitted:admitted.status, tampered:forged.status,
+  alien:{before:alien,after:draft.candidate.code,human,kinds,ms:draft.ms,automatic:automatic.status,
+    comparison:same.comparison,dropped:weakened.status}}

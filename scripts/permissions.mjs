@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict'
+import {mkdir} from 'node:fs/promises'
+import {join} from 'node:path'
+import {permissions} from './native.mjs'
+import {clean, result, until, withServer} from './session.mjs'
+
+const ask = [...permissions, {action:'lean_*',resource:'*',effect:'ask'}]
+const check = `tools.lean.check({code:"theorem approval : True := trivial"})`
+const single = `return await ${check}`
+const triple = `return await Promise.all([${check},${check},${check}])`
+
+const report = await withServer(async ({client:c,create,execute,start,tree,cwd})=>{
+  const prompts = async (s,n=1,path=cwd) => {
+    const batch = await until(async()=>{
+      const requests = await c.permission.list(s)
+      return requests.length === n && requests
+    },`${n} simultaneous permission requests`)
+    for (const r of batch) {
+      assert.equal(r.sessionID,s.sessionID)
+      assert.equal(r.action,'lean_check')
+      assert.equal(r.source.type,'tool')
+      assert.deepEqual(r.resources,[path])
+      assert.deepEqual(r.save,path === cwd ? [path] : [])
+    }
+    return batch
+  }
+  const reply = (s,r,decision) => c.permission.reply({...s,requestID:r.id,decision})
+  const empty = s => until(async()=>!(await c.permission.list(s)).length,'settled approvals')
+  const s = await create(ask)
+  // No policy reply: decoding must reject invalid combinations before ask,
+  // rather than silently discarding the conflicting property.
+  const invalid = await execute(s,`return (await Promise.allSettled([
+    tools.lean.verify({rev:"r",code:""}),
+    tools.lean.verify({rev:"r",challenge:"policy",targets:["policy"]}),
+    tools.lean.search({rev:"r",query:"Nat",profile:"core"})
+  ])).map(r=>r.status)`)
+  assert.deepEqual(invalid,['rejected','rejected','rejected'])
+  await empty(s)
+  assert.equal(tree.sample().lean,0)
+  const first = await start(s,single)
+  await reply(s,(await prompts(s))[0],'once')
+  assert.ok(result(await first()).ok)
+  const concurrent = await start(s,triple)
+  const requests = await prompts(s,3)
+  assert.equal(new Set(requests.map(r=>r.id)).size,3)
+  await Promise.all(requests.map(r=>reply(s,r,'once')))
+  assert.ok(result(await concurrent()).every(x=>x.ok))
+  assert.equal((await c.permission.saved.list()).length,0)
+  const held = await create(ask)
+  const separate = await start(held,single)
+  const [isolated] = await prompts(held)
+  const cancelled = await start(s,triple)
+  await prompts(s,3)
+  assert.ok((await c.session.interrupt({...s,resume:false})).interrupted)
+  assert.equal((await cancelled()).error?.type,'aborted')
+  await empty(s)
+  assert.equal((await c.permission.saved.list()).length,0)
+  assert.equal((await prompts(held))[0].id,isolated.id)
+  await reply(held,isolated,'once')
+  assert.ok(result(await separate()).ok)
+  const denied = await start(s,triple)
+  await reply(s,(await prompts(s,3))[0],'reject')
+  const refusal = await denied()
+  assert.equal(refusal.metadata.toolCalls.length,3)
+  assert.ok(refusal.metadata.toolCalls.every(call=>call.status==='error'))
+  await empty(s)
+  const always = await start(s,single)
+  await reply(s,(await prompts(s))[0],'always')
+  assert.ok(result(await always()).ok)
+  const saved = () => c.permission.saved.list()
+  assert.deepEqual((await saved()).map(r=>[r.action,r.resource]),[['lean_check',cwd]])
+  const again = await create(ask)
+  assert.ok((await execute(again,single)).ok)
+  await empty(again)
+  const special = join(cwd,'**')
+  await mkdir(special)
+  const literal = await create(ask,special)
+  const specialCall = await start(literal,single)
+  await reply(literal,(await prompts(literal,1,special))[0],'always')
+  assert.ok(result(await specialCall()).ok)
+  assert.equal((await saved()).length,1,'wildcard must never become a saved approval')
+  const normal = join(cwd,'a','b')
+  const ambiguous = join(cwd,'a\\b')
+  await mkdir(normal,{recursive:true})
+  await mkdir(ambiguous)
+  const rules = [...ask,{action:'lean_check',resource:normal,effect:'allow'}]
+  const simple = await create(rules,normal)
+  assert.ok((await execute(simple,single)).ok)
+  const different = await create(rules,ambiguous)
+  assert.equal((await c.session.get(different)).location.directory,ambiguous)
+  const refusalPath = await execute(different,`const [r]=await Promise.allSettled([${check}])
+    return {error:r.reason?.message}`)
+  assert.match(refusalPath.error,/ambiguous/)
+  await empty(different)
+  await Promise.all([simple,different].map(s=>c.session.remove(s)))
+  const rule = await create([...ask,{action:'lean_check',resource:'*',effect:'deny'}])
+  assert.equal(await execute(rule,`if (!search({namespace:"lean"}).items.some(t=>t.path==="tools.lean.check")) return true
+    const [r] = await Promise.allSettled([${check}]); return r.status==="rejected"`),true)
+  for (const session of [rule,again,held,literal]) await c.session.remove(session)
+  await c.session.update({...s,archived:true})
+  const archived = await clean(tree)
+  await c.session.update({...s,archived:false})
+  assert.equal((await execute(s,single)).warm,false)
+  const movedTo = join(cwd,'moved')
+  await mkdir(movedTo)
+  await c.session.move({...s,directory:movedTo})
+  await until(async()=>(await c.session.get(s)).location.directory===movedTo,'moved session')
+  const moved = await clean(tree)
+  const afterMove = await start(s,single)
+  const next = await until(async()=>(await c.permission.list(s))[0],'new directory approval')
+  assert.deepEqual(next.resources,[movedTo])
+  await reply(s,next,'once')
+  assert.equal(result(await afterMove()).warm,false)
+  await c.session.remove(s)
+  const removed = await clean(tree)
+  const t = await create()
+  assert.ok((await execute(t,single)).ok)
+  const pending = await create(ask)
+  const interrupted = await start(pending,`return await Promise.all([1,2,3].map(()=>
+    tools.lean.search({profile:"core",query:"Nat",by:"exact"})))`)
+  await until(async()=>(await c.permission.list(pending)).filter(r=>r.action==='lean_search').length===3,
+    'three approvals pending on unload')
+  await c.location.reload()
+  await empty(pending)
+  const stopped = await interrupted()
+  assert.ok(stopped.status==='error'||stopped.metadata?.error)
+  const unloaded = await clean(tree)
+  return {invalidBeforeAsk:invalid.length,once:true,parallel:3,always:true,denied:true,cancelled:3,otherSession:true,
+    wildcardSaved:false,backslashRefused:true,archived:archived.lean,removed:removed.lean,moved:moved.lean,
+    pendingOnUnload:3,unloaded:unloaded.lean}
+})
+console.log(JSON.stringify(report))

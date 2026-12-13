@@ -1,0 +1,28 @@
+{
+  "name": "lean-tools",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/server.ts", "./server": "./src/server.ts" },
+  "engines": { "node": ">=24", "opencode": ">=2.5.1 <3" },
+  "scripts": {
+    "provision": "bash scripts/provision.sh",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-reporter=tap test/*.test.ts",
+    "native": "node scripts/native.mjs test/battle.js",
+    "bench": "node scripts/native.mjs test/latency.js",
+    "permissions": "node scripts/permissions.mjs",
+    "recovery": "node scripts/recovery.mjs",
+    "soak": "node scripts/soak.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1",
+    "zod": "4.1.8"
+  },
+  "devDependencies": {
+    "@opencode/client": "2.5.1",
+    "@types/node": "24.12.2",
+    "effect": "4.1.0",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,28 @@
+# Local toolchain, Mathlib checkout, verifier helpers and run data
+.local/
+node_modules/
+.npm/
+
+# Lean, native and TypeScript build outputs
+.lake/
+build/
+dist/
+*.olean*
+*.ilean*
+*.ir
+*.ir.sig
+*.o
+*.so
+*.a
+*.tsbuildinfo
+
+# Scratch work, caches and logs
+.cache/
+coverage/
+.scratch/
+scratch/
+.tmp/
+tmp/
+*.tmp
+*.log
+*~

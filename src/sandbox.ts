@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { constants, copyFileSync, createWriteStream, lstatSync, mkdirSync, mkdtempSync, rmSync, statfsSync } from "node:fs"
 import { budget, capacity } from "./capacity.ts"
@@ -11,7 +12,7 @@ type Access = { work?: string; privateBytes?: number; scratchBytes?: number; pro
 // Reserve space for concurrent workers and the checkers which decode
 // exports. These are host safety budgets, never per-message truncation.
 function limits() {
-  const fs = statfsSync(local)
+  const fs = statfsSync(tmpdir())
   const cap = budget()
   if (cap.privateBytes < 1024 || !cap.text || !cap.scratch)
     throw Error("Insufficient host memory for Lean")
@@ -21,7 +22,7 @@ function limits() {
 }
 
 export function snapshot(env: Environment, source: string, remaining = limits().disk) {
-  const dir = mkdtempSync(join(local, "library-"))
+  const dir = mkdtempSync(join(tmpdir(), "library-"))
   try {
     for (const file of env.projectFiles!) {
       const from = join(source, file.path), to = join(dir, file.path)

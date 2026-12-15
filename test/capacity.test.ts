@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { budget, Capacity } from "../src/capacity.ts"
-import { environment, local } from "../src/environment.ts"
+import { environment } from "../src/environment.ts"
 import { finished, run, spawnLean } from "../src/sandbox.ts"
 import { Transport } from "../src/transport.ts"
 import { execFileSync } from "node:child_process"
 import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 test("pending admission can be cancelled; failure frees its slot for the next sibling", async () => {
@@ -93,7 +94,7 @@ test("losing either protocol pipe rejects the outstanding request even if the wo
 })
 
 test("an exited leader cannot hide the private memory of live threads", async t => {
-  const work = await mkdtemp(join(local,"threads-"))
+  const work = await mkdtemp(join(tmpdir(),"threads-"))
   t.after(()=>rm(work,{recursive:true,force:true}))
   execFileSync("cc",["-O2","-pthread","test/leader-exit.c","-o",join(work,"threads")],
     {env:{...process.env,TMPDIR:work}})

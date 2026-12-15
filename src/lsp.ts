@@ -156,7 +156,7 @@ export class Workers {
         })
         : { findings: [], blocked: ["Fix elaboration errors first"], redundantImports: [], edits: [], edited: null }
       const candidate = edited && {
-        rev: edited.rev, code: edited.text.slice(edited.prefix.length, -1), edits
+        rev: edited.rev, code: edited.code, edits
       }
       // Keep the selected draft warm, not the last failed trial.
       if (doc.text !== (edited ?? rev).text) await doc.load((edited ?? rev).text, signal)

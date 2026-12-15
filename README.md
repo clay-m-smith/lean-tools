@@ -1,10 +1,10 @@
 # Lean Tools
 
-An [OpenCode V2 plugin](https://opencode.ai/docs/build/plugins/effect) for Lean 4. Check a proof, inspect goals, search Mathlib, simplify a draft, and independently verify and present the result in Code Mode.
+An [OpenCode V2 plugin](https://opencode.ai/docs/build/plugins/effect) for Lean 4. Check a proof, inspect goals, search Mathlib, simplify a draft, and share independently replayable JSON proof bundles.
 
 ## Code Mode
 
-This example shortens a proof that a sum of squares is nonnegative, then checks that the statement stayed the same.
+This example shortens a proof that a sum of squares is nonnegative, then replays the proof and its statement comparison.
 
 ```js
 const c = await tools.lean.check({
@@ -20,10 +20,14 @@ const [draft, original] = await Promise.all([
 if (!original.receipt || !draft.candidate) return {draft, original}
 const proof = await tools.lean.verify({rev: draft.candidate.rev, against: original.receipt})
 if (!proof.receipt) return proof
-return await tools.lean.present({receipt: proof.receipt, latex: "0 \\le i^2+q^2"})
+const base = await tools.lean.export_bundle({receipt: original.receipt})
+const bundle = await tools.lean.export_bundle({receipt: proof.receipt, original: base})
+return await tools.lean.verify_bundle({bundle, original: base})
 ```
 
-`simplify` proposes `by positivity` on a new revision. Use `mode: "analyze"` for findings alone. Matching a receipt yields `audited`; only a separately configured challenge can yield `verified`. See [what counts as a match](TESTING.md#simplification-and-statement-matching).
+`simplify` proposes `by positivity` on a new revision. Matching the original yields `audited`; only a separately configured challenge can yield `verified`. Use `present({receipt: proof.receipt})` for the session-local rendering.
+
+For a standalone proof, just call `tools.lean.export_bundle({code})`. Save the returned JSON in Git. In a fresh session, pass the parsed object to `tools.lean.verify_bundle({bundle})` — no receipt needed. A comparison additionally needs the original bundle to recheck the link. [Bundle contract and trust boundaries](TESTING.md#proof-bundles).
 
 ## Install
 

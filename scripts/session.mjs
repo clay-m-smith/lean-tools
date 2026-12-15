@@ -5,7 +5,6 @@ import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {setTimeout as delay} from 'node:timers/promises'
 import {OpenCode} from '@opencode/client'
-import {local} from '../src/environment.ts'
 import {fixture, permissions} from './native.mjs'
 import {watchTree} from './metrics.mjs'
 
@@ -79,7 +78,7 @@ export async function withServer(run, challenges = {}) {
       }
     }
     const execute = async (s, program) => result(await (await start(s,program))())
-    tree = watchTree(child.pid,local)
+    tree = watchTree(child.pid,f.env.TMPDIR)
     return await run({client, create, start, execute, tree, cwd:f.cwd})
   } finally {
     clearTimeout(watchdog)

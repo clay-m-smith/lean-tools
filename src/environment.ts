@@ -60,6 +60,10 @@ export function environment(project: string, profile: Profile): Environment {
     const base = join(local, "mathlib4")
     const manifest = join(local, "path")
     if (!existsSync(manifest)) throw Error("Mathlib cache not ready. Run npm run provision.")
+    // A checkout can change the detached revision without touching any
+    // compiled module. Include that input in local freshness checks too.
+    const head = join(base, ".git/HEAD")
+    if (existsSync(head)) inputs.push(stamp(head))
     inputs.push(stamp(manifest), stamp(join(base, "lake-manifest.json")))
     for (const path of readFileSync(manifest, "utf8").trim().split(":")) {
       const dir = resolve(base, path)
@@ -83,19 +87,28 @@ export function environment(project: string, profile: Profile): Environment {
 }
 
 export function revision(project: string, input: Source) {
+  // UTF-8 encoding would silently alias an unpaired surrogate with U+FFFD.
+  if (!input.code.isWellFormed()) throw Error("Invalid Unicode source: unpaired surrogate")
   const profile = input.profile ?? "core"
   const imports = [...new Set([...profiles[profile], ...input.imports ?? []])]
   if (imports.some(m => !/^[\p{L}_][\p{L}\p{N}_']*(?:\.[\p{L}_][\p{L}\p{N}_']*)*$/u.test(m)))
     throw Error("Pass dotted Lean module names in imports")
   const env = environment(project, profile)
   const prefix = imports.map(m => `import ${m}\n`).join("")
-  const text = prefix + input.code.replaceAll("\r\n", "\n") + "\n"
+  const code = input.code
+  const text = prefix + code.replaceAll("\r\n", "\n") + "\n"
   const key = digest(JSON.stringify([env.id, imports]))
   const extraImports = imports.slice(profiles[profile].length)
-  return { env, profile, prefix, key, text, extraImports, lines: imports.length, rev: digest(key + text) }
+  // Preserve the submitted bytes for portable hashes. Distinct line endings
+  // must not overwrite another revision's source in the same live session.
+  return { env, profile, prefix, key, code, text, extraImports, lines: imports.length,
+    rev: digest(key + prefix + code + "\n") }
 }
 
 // A proof edit changes neither the imports nor the dependency snapshot.
 export function withText(original: Revision, text: string): Revision {
-  return { ...original, text, rev: digest(original.key + text) }
+  // Edits operate on already normalized compiler input. Escape a residual
+  // CRLF (from CR CR LF) so that submitting the draft normalizes exactly once.
+  const code = text.slice(original.prefix.length, -1).replaceAll("\r\n", "\r\r\n")
+  return { ...original, text, code, rev: digest(original.key + original.prefix + code + "\n") }
 }

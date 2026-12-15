@@ -23,8 +23,6 @@ const good = call('check',ok)
 const report = await withServer(async ({client:c,create,execute,start,tree})=>{
   const a = await create()
   const b = await create()
-  const original = await execute(b,good)
-  assert.ok(original.ok)
   const pathological = [
     'theorem broken ( : Nat : True := by',
     'theorem loop (a : Nat) (f : Nat → Nat) (h : a = f a) : a = 0 := by simp only [h]',
@@ -64,12 +62,23 @@ theorem spin : True := by repeat first | skip`
     return !m.pids.some(p=>p.comm==='sleep') && !m.temps && !m.zombies && m
   },'interrupted sandbox reaped')
   const cancelled = []
+  // Four simultaneous pathological edits above can legitimately evict an
+  // idle document on a two/three-slot host. Establish the healthy sibling
+  // after that burst, then require uninterrupted reuse across every fault.
+  const original = await execute(b,good)
+  assert.ok(original.ok)
   for (const [op,code] of [['check',blocked],['verify',blocked],['simplify',blocked],['simplify',trial]]) {
     if (code===trial) assert.ok((await execute(a,call('check',trial))).ok)
+    // Keep b the most recently used worker. A cold verifier can then
+    // reclaim a's own idle slot even at the two-slot capacity floor.
+    const before = await execute(b,good)
+    assert.ok(before.warm && before.rev===original.rev && before.ok)
     const done = await start(a,call(op,code))
     await entered()
     const sibling = await execute(b,good)
-    assert.ok(sibling.warm && sibling.rev===original.rev && sibling.ok)
+    assert.ok(sibling.warm && sibling.rev===original.rev && sibling.ok,
+      JSON.stringify({op,trial:code===trial,warm:sibling.warm,same:sibling.rev===original.rev,ok:sibling.ok,
+        workers:tree.sample().workers,available:process.availableMemory()}))
     assert.ok(tree.sample().pids.some(p=>p.comm==='sleep'))
     const t = Date.now()
     assert.ok((await c.session.interrupt({...a,resume:false})).interrupted)

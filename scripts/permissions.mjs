@@ -3,6 +3,7 @@ import {mkdir} from 'node:fs/promises'
 import {join} from 'node:path'
 import {permissions} from './native.mjs'
 import {clean, result, until, withServer} from './session.mjs'
+import {bundleHash, bundleSchema} from '../src/bundle-schema.ts'
 
 const ask = [...permissions, {action:'lean_*',resource:'*',effect:'ask'}]
 const check = `tools.lean.check({code:"theorem approval : True := trivial"})`
@@ -39,11 +40,50 @@ const report = await withServer(async ({client:c,create,execute,start,tree,cwd})
     tools.lean.simplify({rev:"r",code:"theorem x : True := trivial"}),
     tools.lean.simplify({rev:"r",profile:"core"}),
     tools.lean.simplify({rev:"r",imports:["Init"]}),
-    tools.lean.search({rev:"r",query:"Nat",profile:"core"})
+    tools.lean.search({rev:"r",query:"Nat",profile:"core"}),
+    tools.lean.export_bundle({receipt:"x",code:"theorem x : True := trivial"}),
+    tools.lean.export_bundle({code:"theorem x : True := trivial",targets:["x","y"],
+      witness:{theoremName:"w",witnessCode:"theorem w : True := trivial"}}),
+    tools.lean.verify_bundle({bundle:{}})
   ])).map(r=>r.status)`)
-  assert.deepEqual(invalid,Array(10).fill('rejected'))
+  assert.deepEqual(invalid,Array(13).fill('rejected'))
   await empty(s)
   assert.equal(tree.sample().lean,0)
+  const exportCall = await start(s,`return await tools.lean.export_bundle({code:"theorem basic : True := trivial"})`)
+  await reply(s,(await prompts(s,1,cwd,'lean_export_bundle'))[0],'once')
+  const bundle = result(await exportCall())
+  assert.equal(bundle.evidence.status,'audited')
+  // These inputs use well-formed persisted documents. It is the attempted
+  // use as evidence (or as an ordered comparison pair) that must not prompt.
+  function document(changes, witness = bundle.nonVacuityWitness) {
+    const b = {...bundle, evidence:{...bundle.evidence,...changes}, nonVacuityWitness:witness}
+    return bundleSchema.parse({...b,bundleSha256:bundleHash(b)})
+  }
+  const failed = document({status:'rejected'})
+  const pair = {targets:['basic','second'],statements:[...bundle.evidence.statements,{name:'second',type:'True'}]}
+  const witness = {theoremName:'w',witnessCode:bundle.source.code}
+  const multi = document(pair,{status:'verified',...witness,witnessExportHash:bundle.evidence.exportHash})
+  const original = document(pair)
+  const swapped = document({...pair,status:'verified',challenge:{id:'pair',targets:pair.targets.toReversed(),
+    digest:bundle.bundleSha256,challengeCodeSha256:bundle.source.codeSha256}})
+  function linked(base, order, targets = base.evidence.targets) {
+    return {original:base,bundle:document({targets,statements:base.evidence.statements,comparison:{
+      originalExportHash:base.evidence.exportHash,originalBundleSha256:base.bundleSha256,order,reduced:[]}})}
+  }
+  const cases = [
+    {bundle,original:bundle}, {receipt:'r',original:failed}, {receipt:'r',original:multi},
+    linked(original,null,pair.targets.toReversed()), {receipt:'r',original,witness},
+    {bundle:swapped}, {receipt:'r',original:swapped}, linked(original,[0]), linked(bundle,[0,0]), linked(bundle,[0,2])
+  ]
+  const extra = await execute(s,`const cases=${JSON.stringify(cases)}
+    return (await Promise.allSettled(cases.map(input=>input.bundle
+      ? tools.lean.verify_bundle(input) : tools.lean.export_bundle(input)))).map(r=>r.status)`)
+  assert.deepEqual(extra,Array(cases.length).fill('rejected'))
+  await empty(s)
+  const replay = await start(s,`return await tools.lean.verify_bundle({bundle:${JSON.stringify(bundle)}})`)
+  await reply(s,(await prompts(s,1,cwd,'lean_verify_bundle'))[0],'reject')
+  assert.deepEqual((await replay()).metadata.toolCalls.map(call=>call.status),['error'])
+  await empty(s)
   // A revision still needs its own approval after a one-shot inline call.
   const simplify = await start(s,`return await tools.lean.simplify({code:"theorem tidy : True := by trivial"})`)
   await reply(s,(await prompts(s,1,cwd,'lean_simplify'))[0],'once')
@@ -142,8 +182,8 @@ const report = await withServer(async ({client:c,create,execute,start,tree,cwd})
   const stopped = await interrupted()
   assert.ok(stopped.status==='error'||stopped.metadata?.error)
   const unloaded = await clean(tree)
-  return {invalidBeforeAsk:invalid.length,once:true,parallel:3,always:true,denied:true,cancelled:3,otherSession:true,
-    simplify:{once:true,denied:true},
+  return {invalidBeforeAsk:invalid.length+extra.length,once:true,parallel:3,always:true,denied:true,cancelled:3,otherSession:true,
+    simplify:{once:true,denied:true},bundles:{exportOnce:true,replayDenied:true},
     wildcardSaved:false,backslashRefused:true,archived:archived.lean,removed:removed.lean,moved:moved.lean,
     pendingOnUnload:3,unloaded:unloaded.lean}
 })

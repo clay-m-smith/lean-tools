@@ -5,9 +5,11 @@ import { channel } from "node:diagnostics_channel"
 import { EventEmitter } from "node:events"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { createServer } from "node:net"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { LeanService } from "../src/service.ts"
-import { environment, local } from "../src/environment.ts"
+import { digest, environment } from "../src/environment.ts"
+import { bundleHash } from "../src/bundle-schema.ts"
 import { compile, run, snapshot } from "../src/sandbox.ts"
 import { Transport } from "../src/transport.ts"
 
@@ -105,7 +107,7 @@ test("cancelling a running cold verifier cannot issue a receipt", async t => {
   t.after(() => s.close())
   const controller = new AbortController()
   // Observe this process's actual compiler launch. Other test files audit
-  // concurrently and may create or remove unrelated .local/audit-* paths.
+  // concurrently and may create or remove unrelated audit-* directories.
   const launches = channel("child_process")
   const observe = (event: unknown) => {
     const child = (event as {process: ChildProcessWithoutNullStreams}).process
@@ -146,7 +148,7 @@ test("admissions are elaborated, not guessed from macro or local identifier spel
   }
 })
 test("actually reproduce lean4#15226 on imports and reject the hidden dependency", async t => {
-  const project = await mkdtemp(join(local,"cycle-"))
+  const project = await mkdtemp(join(tmpdir(),"cycle-"))
   const work = join(project,".lake/build/lib/lean")
   const s = new LeanService(project)
   t.after(async()=>{await s.close(); await rm(project,{recursive:true,force:true})})
@@ -170,6 +172,15 @@ test("actually reproduce lean4#15226 on imports and reject the hidden dependency
   const audit = await s.verify({rev:check.rev})
   assert.equal(audit.status,"rejected")
   assert.deepEqual(audit.axioms,["illicit"])
+  // Rehash the source and envelope of a clean bundle under the *same*
+  // imported environment. Require the independent traversal to name the axiom.
+  const bundle = await s.export_bundle({profile:"project",imports:["Trap"],code:"theorem useTrap : True := trivial"})
+  assert.equal(bundle.evidence.status,"audited")
+  const codeWithTrap = "theorem useTrap (h : S9) : S9 := h"
+  bundle.source = {code:codeWithTrap, codeSha256:digest(codeWithTrap),
+    normalizedRev:digest(`import Lean\nimport Trap\n${codeWithTrap}\n`)}
+  bundle.bundleSha256 = bundleHash(bundle)
+  await assert.rejects(s.verify_bundle({bundle}), /Disallowed dependencies: illicit/)
   // Only the example uses this import. The submitted theorem's graph is clean.
   const transient = (example:string) => s.verify({profile:"project",imports:["Trap"],code:`${example}\n${clean}`})
   const hidden = await transient("example : False := Gap.indirect")
@@ -223,7 +234,7 @@ test("a worker launch without pipes and exhausted stream budgets fail locally", 
   child.emit("error", Error("EMFILE"))
   await assert.rejects(transport.request("initialize",{}), /pipes/)
   const env = environment(process.cwd(),"core"), signal = new AbortController().signal
-  const dir = await mkdtemp(join(local,"stream-"))
+  const dir = await mkdtemp(join(tmpdir(),"stream-"))
   t.after(()=>rm(dir,{recursive:true,force:true}))
   for(const output of [undefined,join(dir,"overflow")]){
     await assert.rejects(run(env, ["lean","--version"],signal,{output,budget:1}),/capacity/)
@@ -232,7 +243,7 @@ test("a worker launch without pipes and exhausted stream budgets fail locally", 
 })
 
 test("project profile refuses nonregular library entries", async t => {
-  const project = await mkdtemp(join(local,"ipc-"))
+  const project = await mkdtemp(join(tmpdir(),"ipc-"))
   const lib = join(project,".lake/build/lib/lean")
   await mkdir(lib,{recursive:true})
   const server = createServer()

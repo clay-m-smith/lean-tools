@@ -1,21 +1,22 @@
 import { createHash, randomUUID } from "node:crypto"
 import { createReadStream } from "node:fs"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { z } from "zod"
 import { digest, environment, local, pin, revision, root, type Revision, type Source } from "./environment.ts"
 import { compile, run } from "./sandbox.ts"
+import { allowedAxioms } from "./bundle-schema.ts"
 
-export type Challenge = Source & { targets: string[] }
+export type Challenge = Source & { targets: string[]; publish?: boolean }
 export type AuditInput = { targets?: string[]; challenge?: string; against?: string; order?: number[] }
-const allowed = ["propext", "Classical.choice", "Quot.sound"]
 const kernels = [["leanchecker", "--silent", "--from-export"], ["lean4lean", "--import"]]
 const inventory = z.object({ roots: z.array(z.string()), theorems: z.array(z.string()) })
 const report = z.object({ axioms: z.array(z.string()), visited: z.number().int().positive(), mismatch: z.string(),
   matched: z.boolean(), reduced: z.array(z.string()),
   forbidden: z.array(z.string()), statements: z.array(z.object({ name: z.string(), type: z.string() })).min(1) })
 type Status = "verified" | "audited" | "incomplete" | "rejected"
-type Evidence = {
+export type Evidence = {
   status: Status; rev: string; targets: string[]; roots: string[]; axioms: string[]
   holes: string[]; diagnostics: string[]; kernels: string[]; visited: number
   environment: string; challenge: string | null; exportHash: string | null
@@ -25,25 +26,29 @@ type Evidence = {
   scope: "exported-declarations"
 }
 
-async function hashFile(path: string) {
+export async function hashFile(path: string, signal: AbortSignal) {
   const hash = createHash("sha256")
-  for await (const chunk of createReadStream(path)) hash.update(chunk)
+  for await (const chunk of createReadStream(path, {signal})) hash.update(chunk)
   return hash.digest("hex")
 }
 
-async function policyHash() {
-  const manifest = await readFile(join(local, "helpers.sha256"), "utf8")
+export async function policyHash(signal: AbortSignal) {
+  const manifest = await readFile(join(local, "helpers.sha256"), {encoding:"utf8", signal})
   const inputs = ["lean/Export.lean", "lean/Audit.lean", ".local/bin/Export", ".local/bin/Audit",
     "lean/Admissions.lean", ".local/bin/Admissions.so",
     "scripts/guard.c", ".local/bin/guard",
     ...kernels.map(([bin]) => `.local/elan/toolchains/leanprover--lean4---v4.36.0/bin/${bin}`)]
   for (const path of inputs) {
-    const sha = await hashFile(join(root, path))
+    const sha = await hashFile(join(root, path), signal)
     if (!manifest.split("\n").includes(`${sha}  ${path}`))
       throw Error(`Stale ${path}; rerun bash scripts/helpers.sh`)
   }
-  return digest(JSON.stringify([pin, manifest, kernels, allowed]))
+  return digest(JSON.stringify([pin, manifest, kernels, allowedAxioms, digest(witnessHelper)]))
 }
+
+// Interpreted in a fresh, project-free sandbox. Bind the exact bytes executed,
+// not a second read of a potentially changed helper.
+export const witnessHelper = await readFile(join(root, "lean/Witness.lean"), "utf8")
 
 class Rejected extends Error {
   transient = false
@@ -83,7 +88,7 @@ async function build(base: string, kind: "solution" | "challenge",
 }
 
 export class Verifier {
-  #receipts = new Map<string, { evidence: Evidence; source: Pick<Revision,"profile" | "text" | "lines"> }>()
+  #receipts = new Map<string, { evidence: Evidence; source: Omit<Revision,"env">; challenge?: string }>()
   #challenges: Map<string, Challenge>
   #project: string
   constructor(project: string, challenges: Record<string, Challenge>) {
@@ -91,7 +96,18 @@ export class Verifier {
     this.#challenges = new Map(Object.entries(structuredClone(challenges)))
   }
 
-  async verify(source: Revision, request: AuditInput, signal: AbortSignal): Promise<Evidence> {
+  record(receipt: string) {
+    const record = this.#receipts.get(receipt)
+    if (!record) throw Error("Unknown, altered or expired Lean receipt")
+    const {evidence, source, challenge} = structuredClone(record)
+    const env = environment(this.#project, source.profile)
+    if (env.id !== evidence.environment) throw Error("Stale original environment")
+    return { evidence, source:{...source, env}, challenge }
+  }
+
+  clear() { this.#receipts.clear() }
+
+  async verify(source: Revision, request: AuditInput, signal: AbortSignal, checkedExport?: string): Promise<Evidence> {
     const start = performance.now()
     // Bind the compiler, comparison and eventual receipt to the same inputs,
     // even when a direct caller reuses mutable request objects during an await.
@@ -104,11 +120,11 @@ export class Verifier {
       axioms: [], visited: 0, receipt: null, exportHash: null, ms: 0
     }
     signal.throwIfAborted()
-    const base = await mkdtemp(join(local, "audit-"))
+    const base = await mkdtemp(join(tmpdir(), "audit-"))
     try {
       const work = join(base, "proof")
       await mkdir(work)
-      evidence.policy = await policyHash()
+      evidence.policy = await policyHash(signal)
       const spec = input.challenge === undefined ? undefined : this.#challenges.get(input.challenge)
       if (input.challenge !== undefined && !spec) throw Error("Unknown trusted challenge")
       const original = input.against === undefined ? undefined : this.#receipts.get(input.against)
@@ -135,7 +151,7 @@ export class Verifier {
         if (evidence.targets.some(t => !reference.theorems.includes(t))) throw Error("Missing reference theorem")
         // Do not retain giant exports or trust re-elaboration of the same source.
         // Require byte identity with what both kernels actually checked.
-        if (original && await hashFile(join(work, "challenge.ndjson")) !== original.evidence.exportHash)
+        if (original && await hashFile(join(work, "challenge.ndjson"), signal) !== original.evidence.exportHash)
           throw Error("Original export could not be reproduced exactly")
       }
       await writeFile(join(work, "audit.json"), JSON.stringify({
@@ -154,7 +170,7 @@ export class Verifier {
       if (mismatch) throw new Rejected(mismatch)
       if (matched !== !!trusted) throw Error("Missing or unexpected statement comparison")
       const path = "solution.ndjson"
-      evidence.exportHash = await hashFile(join(work, path))
+      evidence.exportHash = await hashFile(join(work, path), signal)
       for (const kernel of kernels) {
         const result = await run(isolated, [...kernel, path], signal, { work })
         if (result.code) throw Error(`${kernel[0]} failed (${result.code}): ${result.stderr}\n${result.stdout}`)
@@ -162,6 +178,9 @@ export class Verifier {
       }
       for (const input of trusted ? [rev,trusted] : [rev])
         if (environment(this.#project, input.profile).id !== input.env.id) throw Error("Stale environment")
+      // Only the private bundle verifier asks to retain the exact checked bytes
+      // for a second, read-only comparison. Never accept paths in tool input.
+      if (checkedExport) await link(join(work, path), checkedExport)
       signal.throwIfAborted()
       evidence.status = spec ? "verified" : "audited"
       if (original) evidence.comparison = {
@@ -178,9 +197,11 @@ export class Verifier {
     }
     signal.throwIfAborted()
     evidence.ms = Math.round(performance.now() - start)
-    if (evidence.receipt) this.#receipts.set(evidence.receipt, {
-      evidence: structuredClone(evidence), source: { text: rev.text, lines: rev.lines, profile: rev.profile }
-    })
+    if (evidence.receipt) {
+      // Do not retain a copy of every project file stamp per receipt.
+      const {env, ...source} = rev
+      this.#receipts.set(evidence.receipt, {evidence:structuredClone(evidence), source, challenge:input.challenge})
+    }
     return evidence
   }
 

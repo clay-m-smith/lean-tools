@@ -63,6 +63,10 @@ async function finish(lean,{profile,imports}) {
   if (!ok || proof.status!=='verified' || proof.kernels.length!==2) throw Error(JSON.stringify(proof))
   const view = await timed('present',{receipt:proof.receipt})
   if (view.evidence.rev!==rev || view.status!=='verified') throw Error('receipt mismatch')
+  const bundle = await timed('export_bundle',{receipt:proof.receipt})
+  const replay = await timed('verify_bundle',{bundle})
+  if (replay.status!=='verified' || replay.challenge!=='trusted' || replay.exportHash!==proof.exportHash)
+    throw Error('bundle replay mismatch: '+JSON.stringify(replay))
   return {profile,timings,rev,receipt:proof.receipt}
 }
 
@@ -85,7 +89,7 @@ const report = await withServer(async ({client,tree,create,execute,cwd})=>{
   const sessions = await Promise.all(Array.from({length:6},()=>create()))
   const stages = {}
   const ready = await Promise.all(sessions.map(s=>execute(s,'return {ready:search({namespace:"lean"}).items.length}')))
-  assert.ok(ready.every(r=>r.ready===6))
+  assert.ok(ready.every(r=>r.ready===8))
   stages.ready = snapshot(tree.sample())
   // Inspect actual decoding, not the raw inputs recorded in toolCalls.
   const bound = await execute(sessions[0],`
@@ -161,7 +165,7 @@ const report = await withServer(async ({client,tree,create,execute,cwd})=>{
   assert.deepEqual(invalidated,{stale:true,staleEdit:true,staleReceipt:true,foreign:true,fresh:true})
   const timings = samples.flatMap(s=>s.timings.map(([op,ms,warm])=>({profile:s.profile,op,ms,warm})))
   const latency = {}
-  for(const op of ['check','inspect','search','simplify','verify','present'])
+  for(const op of ['check','inspect','search','simplify','verify','present','export_bundle','verify_bundle'])
     latency[op] = stats(timings.filter(t=>t.op===op).map(t=>t.ms))
   for(const p of profiles) latency[p] = stats(timings.filter(t=>t.profile===p && t.op==='check').map(t=>t.ms))
   for(const warm of [true,false]) latency[warm?'warm':'cold'] = stats(timings.filter(t=>t.op==='check' && t.warm===warm).map(t=>t.ms))

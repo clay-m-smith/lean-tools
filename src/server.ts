@@ -4,10 +4,11 @@ import { realpath } from "node:fs/promises"
 import { z } from "zod"
 import { LeanService } from "./service.ts"
 import { edit, finding } from "./simplify.ts"
+import { bundleSchema, moduleName, replayableSchema, replaySchema, text as str } from "./bundle-schema.ts"
 
-const str = z.string(), strings = str.array(), n = z.int().nonnegative()
+const strings = str.array(), n = z.int().nonnegative()
 const profile = z.enum(["core", "radar", "mathlib", "project"])
-const source = { profile: profile.optional(), imports: strings.optional() }
+const source = { profile: profile.optional(), imports: moduleName.array().optional() }
 const revision = { rev: str.min(1) }
 const query = { query: str.trim().min(1), by: z.enum(["exact", "name", "type"]).optional(),
   count: z.int().positive().optional(), cursor: n.optional() }
@@ -22,7 +23,7 @@ const ownImports = { not: { anyOf: [{required:["rev","profile"]},{required:["rev
 const oneSource = { oneOf: [{required:["rev"]},{required:["code"]}] }
 const exclusive = (v: {rev?: string; code?: string}) => (v.rev === undefined) !== (v.code === undefined)
 const order = n.array()
-const challenge = z.strictObject({ ...source, code: str, targets: strings.min(1) })
+const challenge = z.strictObject({ ...source, code: str, targets: strings.min(1), publish:z.boolean().optional() })
 const position = z.strictObject({ line: n, character: n })
 const point = z.object({ line: z.int(), character: n })
 const diagnostic = z.object({ severity: n, message: str, range: z.object({ start: point, end: point }) })
@@ -80,6 +81,33 @@ const specs = {
     description: "Render an authentic session receipt and its exact Lean source; optional summary and LaTeX are informal only.",
     input: z.strictObject({ receipt: str, summary: str.optional(), latex: str.optional() }),
     output: z.object({ status, markdown: str, latex: str.nullable(), lean: str, evidence })
+  },
+  export_bundle: {
+    description: "Return lean-bundle/v1 JSON, not a file. Pass a receipt (plus original bundle for comparisons) OR rev/code with optional targets or challenge. analyze includes readability. A witness must prove joint inhabitation of one target's binders.",
+    input: z.strictObject({...selection, code:str.min(1).optional(), receipt:str.min(1).optional(),
+      targets:str.min(1).array().optional(), challenge:str.min(1).optional(), original:replayableSchema.optional(),
+      analyze:z.boolean().optional(), witness:z.union([z.literal("not-applicable"),
+        z.strictObject({theoremName:str.min(1), witnessCode:str.min(1)})]).optional()})
+      .refine(standalone,"Revision already determines imports")
+      .refine(v=>[v.receipt,v.rev,v.code].filter(x=>x!==undefined).length===1,"Choose receipt, rev or code")
+      .refine(v=>!v.receipt || ![v.profile,v.imports,v.challenge,v.targets].some(x=>x!==undefined),
+        "Receipt already determines source and targets")
+      .refine(v=>!v.original || !!v.receipt,"A comparison requires a receipt")
+      .refine(v=>!v.challenge || !v.targets,"Choose targets or challenge")
+      .refine(v=>{
+        const targets = v.targets ?? v.original?.evidence.targets
+        return typeof v.witness !== "object" || !targets || targets.length === 1
+      },"A witness requires exactly one target")
+      .meta({allOf:[ownImports,{oneOf:[...oneSource.oneOf,{required:["receipt"]}]}]}),
+    output: bundleSchema
+  },
+  verify_bundle: {
+    description: "Replay persisted JSON in fresh sandboxes; no session state or file access required. Throws on mismatch. Only owner challenges yield verified. Pass original to replay a comparison link; otherwise only the proof is audited.",
+    input: replaySchema,
+    output: z.object({status:z.enum(["verified","audited"]), bundleSha256:str, exportHash:str,
+      targets:strings, kernels:strings, axioms:strings, visited:n,
+      challenge:z.enum(["trusted","embedded"]).nullable(), comparison:z.enum(["matched","not-replayed"]).nullable(),
+      witness:z.enum(["verified","unchecked","not-applicable"])})
   }
 }
 
@@ -173,7 +201,7 @@ export default Plugin.define({
       })
     }))
     yield* ctx.tool.transform(editor => {
-      editor.namespace({ name: "lean", description: "Sandboxed Lean 4.36. check → inspect/search/simplify → verify → present. Revisions and receipts are scoped to an open session and directory." })
+      editor.namespace({ name: "lean", description: "Sandboxed Lean 4.36. check → inspect/search/simplify → verify → present. Revisions and receipts are session-local. export_bundle → verify_bundle for portable JSON." })
       for (const tool of tools) {
         if (editor.get(`lean_${tool.name}`)) throw Error(`Duplicate lean_${tool.name} registration`)
         editor.add(tool)

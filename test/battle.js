@@ -1,6 +1,7 @@
 /*RADAR_FIXTURES*/
 const catalog = search({namespace: "lean"})
-if (catalog.items.length !== 6 || !catalog.items.some(t => t.path === "tools.lean.simplify"))
+if (catalog.items.length !== 8 || !["simplify","export_bundle","verify_bundle"].every(name=>
+  catalog.items.some(t=>t.path==="tools.lean."+name)))
   throw Error(JSON.stringify(catalog))
 const lean = tools.lean
 const must = (cond, detail) => { if (!cond) throw Error(JSON.stringify(detail)) }
@@ -94,9 +95,15 @@ must(same.status==="audited" && same.comparison?.receipt===original.receipt &&
   same.comparison.order.join()==="1,0,2" && same.kernels.length===2, same)
 const rendered = await lean.present({receipt:same.receipt})
 must(rendered.lean.includes(human) && rendered.evidence.comparison?.receipt===original.receipt, rendered)
+const base = await lean.export_bundle({receipt:original.receipt,analyze:true})
+const bundle = await lean.export_bundle({receipt:same.receipt,original:base})
+must(base.readability.analyzed && base.readability.findings.length &&
+  bundle.evidence.comparison.originalBundleSha256===base.bundleSha256, bundle)
+const replay = await lean.verify_bundle({bundle,original:base})
+must(replay.comparison==="matched" && replay.status==="audited" && replay.exportHash===same.exportHash, replay)
 const weakened = await lean.verify({code:human.replace("(h : i < q) ",""),profile:"radar",
   against:original.receipt,order:[1,0]})
 must(weakened.status==="rejected" && !weakened.receipt && !weakened.comparison, weakened)
-return {results, passed: results.length, repaired, isolated:true, admitted:admitted.status, tampered:forged.status,
+return {results, passed: results.length, repaired, isolated:true, admitted:admitted.status, tampered:forged.status, replay,
   alien:{before:alien,after:draft.candidate.code,human,kinds,ms:draft.ms,automatic:automatic.status,
     comparison:same.comparison,dropped:weakened.status}}

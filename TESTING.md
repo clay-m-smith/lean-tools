@@ -1,6 +1,6 @@
 # Lean Tools — local acceptance record, 2026-12-13
 
-**Recommended for supervised use in trusted projects, not blanket unattended access.** Keep `lean_*` actions, including `lean_simplify`, behind explicit project-scoped rules. The integration tests use OpenCode's actual `execute` path without registering the plugin globally.
+**Recommended for supervised use in trusted projects, not blanket unattended access.** Keep `lean_*` actions, including `lean_export_bundle` and `lean_verify_bundle`, behind explicit project-scoped rules. The integration tests use OpenCode's actual `execute` path without registering the plugin globally.
 
 ## Installation and reproduction
 
@@ -15,23 +15,236 @@ Tested on Linux x86-64 with Node 26.15.0 (26.13.1 for the December 12 baseline),
 
 From `.local/logs/provision.log`: toolchain ready at 356 s; all 9,117 cache files downloaded and decompressed by 446 s. No Mathlib source build. A separate plain `lean --stdin` with `import Mathlib` succeeded using the cached path. Initial checkout footprint was about 11.3 GiB, including the toolchain (3.1 GiB), Mathlib checkout and artifacts (7.3 GiB), download cache (458 MiB), helpers (237 MiB), npm cache (162 MiB) and dependencies (181 MiB).
 
-Follow the [installation steps](README.md#install) through `npm test`. Provisioning stops if the prebuilt Mathlib cache is missing or incomplete; it does not build Mathlib from source. Reprovision if you move the checkout. After editing `lean/` or `scripts/guard.c`, rebuild with `bash scripts/helpers.sh` and check the verifier inputs with `sha256sum -c .local/helpers.sha256`. The script also builds `Search.so` and `Readability.so`; they're interactive helpers, not part of the trusted verifier.
+Follow the [installation steps](README.md#install) through `npm test`. Provisioning stops if the prebuilt Mathlib cache is missing or incomplete; it does not build Mathlib from source. Reprovision if you move the installation. After editing compiled helpers or `scripts/guard.c`, rebuild with `bash scripts/helpers.sh` and check the verifier inputs with `sha256sum -c .local/helpers.sha256`. The script also builds `Search.so` and `Readability.so`; they're interactive helpers, not part of the trusted verifier. `Witness.lean` runs from the exact source bytes included in the policy digest; no helper rebuild is needed for it.
 
 Run the integration drivers sequentially so their resource measurements do not overlap:
 
 ```sh
-TMPDIR="$PWD/.local" npm run native       # radar, noisy drafts, comparisons and controls
-TMPDIR="$PWD/.local" npm run bench        # cold starts; 120 each of edits, analyses and cleanups
-TMPDIR="$PWD/.local" npm run permissions  # approvals, cancellation and teardown
-TMPDIR="$PWD/.local" npm run recovery     # pathological proofs and worker crashes
-TMPDIR="$PWD/.local" npm run soak         # six sessions, four profiles and a module rebuild
+npm run native       # radar, noisy drafts, comparisons and controls
+npm run bench        # cold starts; 120 each of edits, analyses and cleanups
+npm run permissions  # approvals, cancellation and teardown
+npm run recovery     # pathological proofs and worker crashes
+npm run soak         # six sessions, four profiles and a module rebuild
 ```
 
-`native` and `bench` use `opencode --standalone`. The other drivers use an authenticated loopback `opencode serve` and check for OpenCode 2.5.1. They use disposable HOME/XDG/project directories, not the user's service or permissions. The harness scripts only the model response on loopback and reads the `execute` result back from OpenCode session context. No external model or `radar-ai` code runs. Watchdogs stop a stuck harness; proof acceptance has no elapsed-time gate. Run records are local, not distributed with the repository. Paths starting with `accepted/` or `binding/` are relative to `.local/logs/simplify-v1/`.
+`native` and `bench` use `opencode --standalone`. The other drivers use an authenticated loopback `opencode serve` and check for OpenCode 2.5.1. They use disposable HOME/XDG/project directories, not the user's service or permissions. The harness scripts only the model response on loopback and reads the `execute` result back from OpenCode session context. These five drivers need neither an external model nor the `radar-ai` checkout. Watchdogs stop a stuck harness; proof acceptance has no elapsed-time gate. Runtime scratch and test fixtures use `os.tmpdir()`; choose a private `TMPDIR` with space for concurrent exports. Only provisioning and explicit helper rebuilds need to write the installation. Older records under `accepted/` or `binding/` refer to `.local/logs/simplify-v1/`, not the bundle run.
+
+## Proof bundles
+
+The two new Code Mode tools exchange **objects**, not paths. The caller persists the result with an authorized file tool or application, e.g. `JSON.stringify(bundle, null, 2) + "\n"` in a Git-tracked file. Parse that file before replay. Neither tool follows a path in a bundle, runs Lake, downloads dependencies or commits anything.
+
+| Call | Meaning |
+| --- | --- |
+| `export_bundle({code, profile?, imports?, targets?, challenge?})` | Fresh private audit and direct `lean-bundle/v1` object. Choose at most one of `targets` and owner `challenge`. If neither is provided, audit all submitted theorems. |
+| `export_bundle({rev, targets?, challenge?})` | Same audit using a session revision. Do not repeat `code`, `profile` or `imports`. |
+| `export_bundle({receipt, original?})` | Package a genuine success from this open session. A compared receipt requires the **original bundle**, not a caller-supplied hash. |
+| `verify_bundle({bundle, original?})` | Validate the document and replay in new sandboxes. Success returns `{status, bundleSha256, exportHash, targets, kernels, axioms, visited, challenge, comparison, witness}`. Failure throws. No live receipt is read or returned. |
+
+All three export forms also accept `analyze: true` and `witness`. Analysis runs `simplify` in analyze-only mode on the submitted source. Ranges exclude injected imports and use zero-based UTF-16 coordinates. `simplifiedFromExportHash` records a checked comparison when the session saw that exact original → candidate simplification. These annotations are hashed, **not** proof claims or rederived by replay. A failed inline audit may instead produce an `incomplete` or `rejected` document, including partial diagnostics, empty/duplicate targets or a null policy hash. Such documents are never positive replay results.
+
+**What is bound.** `source.code` is the submitted source body, including its line endings; `codeSha256` hashes its exact UTF-8 bytes. `normalizedRev` hashes the complete compiler input (effective import prefix, body with CRLF normalized to LF, final newline). `environmentId` hashes the canonical Lean pin, Mathlib commit (`none` for core), profile, effective imports and, when present, the ordered relative paths and SHA-256s of the admitted project library files. Host-local freshness stamps are still used to detect changes during a call, never serialized as portable identities. Recreate the same pinned installation and project inputs at the destination; the JSON does not redistribute libraries or binaries. Replay requires the same checked helper/guard/kernel policy.
+
+`bundleSha256` is SHA-256 of compact UTF-8 JSON with recursively sorted object keys, preserving arrays, **excluding only** top-level `createdAt`, `originSessionReceipt`, `bundleSha256`, and `evidence.receipt`. Both optional receipt fields are omitted on export and ignored for authority on replay. This is a content digest, not a signature: pin the Git revision or a digest from a trusted channel to establish *which* document was intended. A fully rewritten, rehashed, valid new proof is not evidence of authorship. `bind.ts`'s `expectedBundleSha256` instead pins the **whole file**, including whitespace.
+
+**What is rechecked.** Replay starts with no session state. It runs the source through the same `Admissions.so`, independent exported-constant traversal (including the imported-dependency `lean4#15226` regression), `leanchecker --silent --from-export` and `lean4lean --import` gates as `verify`. The export hash, targets, roots, statements, axioms, diagnostics, visited count and kernel results must match, not just the envelope hash. After the last proof or witness check, replay checks the helper policy again and checks every participating environment for changes. Unstable builds/diagnostics fail closed. The assurance is about exported declarations, not arbitrary metaprograms, measurements or the correspondence of a model to reality.
+
+- **Challenge.** The portable digest binds ID, ordered targets, challenge code hash and challenge environment ID. A matching owner-configured challenge yields `verified` / `trusted`. Only the owner may opt in to `publish: true` in the challenge configuration; the code is embedded only for identical import contexts. Without a configured owner, a published challenge is compared independently but returns `audited` / `embedded`, never owner verification. Missing private code without an owner or a conflicting local contract fails. No challenge gives `audited` / `null`.
+- **Comparison.** v1 carries `originalExportHash` and `originalBundleSha256`, not the original proof body. A single candidate JSON replays its own audit and explicitly reports `comparison: "not-replayed"`. Pass `original` to replay the immediate original proof, check both hashes, reproduce the original export and redo the full comparison including binder order and reductions (`"matched"`). No transitive lineage or owner status is inherited. For no link, `comparison` is `null`.
+- **Non-vacuity.** Omitted `witness` means `unchecked`; `"not-applicable"` is a caller annotation, not a verified conclusion. To earn `verified`, supply `{theoremName, witnessCode}` naming a **separate** theorem under the same imports. For one monomorphic target with nonempty leading binders, prove `∀ Q : Prop, (∀ <all binders including premises>, Q) → Q`. This encodes joint existence: the continuation receives a single consistent assignment and every required proof. No inference about hidden premises in definitions or an empirical population is made.
+
+```js
+const bundle = await tools.lean.export_bundle({
+  code: "theorem demo (n : Nat) (h : n = 0) : n = 0 := h",
+  witness: {
+    theoremName: "instanceZero",
+    witnessCode: "theorem instanceZero (Q : Prop) (k : ∀ n : Nat, n = 0 → Q) : Q := k 0 rfl"
+  }
+})
+return await tools.lean.verify_bundle({bundle})
+```
+
+The witness gets its own compilation, admission scan, exported-graph audit and both kernel checks on export and replay. A separate project-free sandbox runs [Witness.lean](lean/Witness.lean) over the exact checked export bytes, comparing the witness type against the target's dependent telescope and the recursive definitions of its constants. It looks through leading `let` and applied-lambda redexes so they cannot hide another premise. An unrelated `True`, a dropped premise, a changed predicate with the same name, `sorry` or a substituted witness hash cannot earn this result. A narrower `allowedAxioms` restriction also applies to the witness.
+
+### Adversarial and lifecycle controls
+
+- [Contract tests](test/bundle-schema.test.ts) cover closed objects, Unicode module and path rules, canonical exclusions, failure-state flexibility, mutually exclusive references, safe coordinates and conditional success fields. The live cross-language check additionally compares schema decisions and canonical digests against `rf_kit` on real and mutated data.
+- [Replay tests](test/bundle.test.ts) forge the envelope **again after mutation**, including replacement source with a transient admission, altered challenge identity, statements, roots, export hash, visited count, diagnostics, axiom list and toolchain. Identical project library bytes work after relocation; changed inputs do not. A project dependency added during the final witness check invalidates even a core proof with a project-profile challenge. The [import-cycle fixture](test/service.test.ts) also requires replay to name the disallowed axiom missed by `#print axioms`.
+- [Witness tests](test/bundle-witness.test.ts) use independently checked replacement exports, impossible premises behind β/ζ redexes, changed definitions, a false witness hash on a comparison original, and a policy narrowed below the witness dependencies. The checker must reject these without mistaking ordinary elaboration or an unrelated theorem for joint satisfiability.
+- `permissions` tests both new V2 actions, including malformed requests that must not prompt. `recovery` first runs a four-way pathological edit burst; that burst can evict idle documents on hosts with fewer than four slots. It establishes the healthy sibling **after** the burst, then requires uninterrupted warm revision reuse before and during each fault and after forced crashes. `soak` includes native export/replay on all four profiles. Scratch monitoring follows the actual private `TMPDIR`, including `audit-witness-*`.
+
+### Live three-way check
+
+This optional driver needs read access to the named source and two other local projects. Supply a **new** output directory outside those repositories. It starts three separate private OpenCode servers, terminates each before the next, writes and rereads the JSON, and runs the consumers without changing their checkouts.
+
+```sh
+node scripts/interop.mjs "$RADAR_AI/air_mover/stage_b/Bayes.lean" \
+  "$RESEARCH_FACTORY" "$OPENCODE_TOOLING/src/epistemic/bind.ts" "$NEW_OUTPUT_DIRECTORY"
+```
+
+The script submits the full file, targets `StageB.change` against a separately supplied statement, and proves the premises jointly at `p = l = 0`. It checks receipt-free replay both without and with the owner contract. `rf_kit.commit.validate_lean_bundle_doc` applies the actual `schemas/lean-bundle.v1.json` and semantic checks. `verifyEpistemicBindings` invokes the live private `verifyFormalBundle` with the correct whole-file and export hashes. A separate byte-count measurement is the only empirical artifact; the proof does not discharge it. The negative control uses the bundle as `artifactPath` and requires `FORMAL_BUNDLE_AS_EMPIRICAL_ARTIFACT`.
+
+| Boundary | What a pass means | What it does not mean |
+| --- | --- | --- |
+| Lean Tools | For real `p,l` with `0 ≤ p < 1` and `0 ≤ l`, `post p l − p = p(1−p)(l−1)/(1−p+p·l)`, where `post p l = p·l/(1−p+p·l)`. Both kernels accept the export, and the trusted run also matches the requested statement. | No measured system performance, inference quality or empirical interpretation of `p` or `l`. The rest of the file is audited, not independently specified by this challenge. |
+| Research Factory | The persisted object passes its v1 structure, semantic conditions and canonical digest. | The validator does not run a proof checker. |
+| OpenCode Tooling | The pinned JSON file, named theorem, reported proof status, export digest, holes and axiom policy satisfy the formal reference. | The binder does not replay Lean. The proof is not an empirical artifact. |
+
+### Final bundle run — 2026-12-13
+
+**Passed in order, 23:40:50–23:54:05 UTC (13 min 15 s).** The working tree was based on `edbe19dd39edc3a545870a5733c2a0ec1438640e`. The local evidence root is `/tmp/opencode/lean-bundles-PBVsUsOH/`. `gauntlet4/order` records start and finish times to the second; the times below are wall-clock differences including startup. Test scratch was a private, ignored `.scratch/` on the project disk, removed after the run. The installation was not rebuilt. All ten helper manifest entries matched.
+
+| Step | Seconds | Result |
+| --- | ---: | --- |
+| `npm run typecheck` | 3 | Passed |
+| `npm test` | 124 | 49 passed, 0 failed, skipped, cancelled or pending |
+| `npm run native` | 170 | 3/3 radar challenges verified; all three noisy drafts shortened by 39 UTF-16 units and matched. The `energy` edit went from 210 to 79 units. `[1,0,2]` matched on replay. The verifier rejected a dropped premise and an admission; `present` rejected an altered receipt. |
+| `npm run bench` | 27 | 120 warm edits, 120 analyses and 120 cleanups; four profiles |
+| `npm run permissions` | 17 | 23 malformed calls rejected before approval. Export allowed once, replay independently denied. Three pending requests cancelled without losing the other session's prompt. No Lean processes remained on archive, move, removal or unload. |
+| `npm run recovery` | 19 | Four pathological inputs failed as intended for both check and simplify. 600 theorems elaborated in 809 ms. Four interruptions, two forced crashes and a final successful audit. |
+| `npm run soak` | 260 | 588 timed calls, six sessions, four profiles, 190 distinct branch revisions, bursts of 16. Both repair loops verified and matched; stale and foreign handles refused, rebuilt library visible. |
+| README through `node scripts/native.mjs` | 65 | Exact `js` block: `energy`, `audited`, comparison `matched`, both kernels, 6,838 declarations visited |
+| `node scripts/interop.mjs …` | 110 | Real file issued, persisted, reread, independently replayed twice, validated and bound; empirical misuse rejected |
+
+**Persisted result.** `live4/Bayes.bundle.json` is 7,791 bytes. It preserves all 1,639 UTF-8 bytes of `Bayes.lean`, with no session receipt. It contains 20 roots, one challenged target (`StageB.change`), zero holes and no audit diagnostics. The optional analysis reported four findings outside that target. Both replays visited 7,548 declarations, checked `inhabitedChange`, and used `leanchecker` and `lean4lean`. The only reported axioms were `Classical.choice`, `Quot.sound`, `propext`. The server without an owner returned `audited` / `embedded`; the independent owner-configured server returned `verified` / `trusted`.
+
+Research Factory reproduced the canonical digest, also identical to `live3` despite a different timestamp. OpenCode Tooling accepted the **file** digest with the checked export, no issues and `dischargesEmpiricalClaim: false`. Substituting the bundle for `live4/measurement.json` produced exactly `FORMAL_BUNDLE_AS_EMPIRICAL_ARTIFACT`.
+
+| SHA-256 input | Digest |
+| --- | --- |
+| `Bayes.lean` | `61941de2a64450dcebdb58acb32827ae3dd32bd88c95881a602727cf85aa3e5b` |
+| Canonical `bundleSha256` | `ef228e41a7071da9ca116f9295b4368f1312e5aae67668835301d5c1dfefffa0` |
+| File bytes for `expectedBundleSha256` | `a80f4ff6b227ec1f4cccf24ee9848a13d134414cba1290833ff262957196cf94` |
+| Checked proof export | `f404bbfd84c9c036b73d4cc311ab6a0dc3532cb005f59d1ba37f0a6011d04174` |
+| Checked witness export | `24a8ee6df8aa70ee8fd45914ea5b4f8367c99138abe12dfb52631d4a2193897c` |
+| Research Factory `schemas/lean-bundle.v1.json` | `6b16c1ed7e83cfc4d2bb5b54d35856f21d2fe670244bc7a54f6642cd4de9c5f5` |
+| OpenCode Tooling `src/epistemic/bind.ts` | `00972b68093ad7bf88899e1eb80a1fbd57cf1f2752b1f727f7a78520c083d6b6` |
+| `gauntlet4/inputs.sha256` (50 inputs, including README, excluding this report) | `57bf3b69fae028e0cb17c17dc401e277086d549c6f733e3f27085f1af2208d39` |
+| `gauntlet4/results.sha256` (logs, order, README program, two JSON files) | `84138c6a217f68010b229731310fbd28ade3478f1a7fd9a62d6140e62a478c59` |
+
+Run `sha256sum -c /tmp/opencode/lean-bundles-PBVsUsOH/gauntlet4/{inputs,results}.sha256` from the original checkout to verify the local record. Test receipts in `/home/csmith/projects/lean-tools`: `r_3a183cf2ba803e3d_3c7b19434d2b0701474dd82a` (focused checks including permission controls, freshness and RF parity) and `r_3a183cf2ba803e3d_2c7b348453f02ba8af57ec7b` (final run reconciliation, live proof and protected inputs). These are **test** receipts, not required by Lean.
+
+#### Timing and resource observations
+
+All values below are milliseconds unless noted. In `gauntlet4/native.log`, the three challenge runs and their cleaned versions used the same fixtures as the [earlier radar run](#what-the-three-radar-proofs-establish).
+
+| Challenge | Check | Verify | Clean | Compare | Visited |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `radar_posterior_reduction` | 1,318 cold | 12,224 | 561 | 12,939 | 7,362 |
+| `radar_normalized_trace_nonnegative` | 67 warm | 14,403 | 709 | 15,759 | 8,437 |
+| `radar_power_loss_bound` | 188 warm | 13,642 | 837 | 14,307 | 8,263 |
+
+Sequential [benchmark](test/latency.js): nearest-rank **p50 / p95 / p99** per operation. Cold means a new worker, not an empty OS cache. In particular, the 16.4 s Mathlib startup was a single observation. The small warm cleanups are not full proof audits.
+
+| Profile | Cold check | n each | Warm edit | Analyze | Clean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Core | 550 | 20 | 6 / 8 / 9 | 3 / 4 / 5 | 6 / 7 / 8 |
+| Project | 580 | 20 | 7 / 8 / 9 | 3 / 4 / 5 | 7 / 8 / 13 |
+| Radar | 1,422 | 40 | 40 / 50 / 270 | 2 / 3 / 4 | 8 / 10 / 15 |
+| Mathlib | 16,418 | 40 | 41 / 49 / 57 | 2 / 3 / 5 | 8 / 11 / 12 |
+
+The [soak](scripts/soak.mjs) includes queueing and native dispatch. Of 198 checks, 61 reported worker reuse, 133 were cold and four had no warm flag. The four exports used existing receipts, one per profile. Each replay repeated the proof checks. With four observations, the p95 and p99 are simply the maximum, not estimates of a service guarantee.
+
+| Operation | n | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `check` | 198 | 1,589 | 9,052 | 11,382 | 12,017 |
+| `inspect` | 192 | 956 | 5,176 | 7,675 | 8,320 |
+| `search` | 152 | 1,285 | 4,241 | 6,544 | 6,700 |
+| `simplify` | 22 | 71 | 4,989 | 5,648 | 5,648 |
+| `verify` | 8 | 14,887 | 24,191 | 24,191 | 24,191 |
+| `present` | 8 | 3 | 4 | 4 | 4 |
+| `export_bundle` | 4 | 2,543 | 5,229 | 5,229 | 5,229 |
+| `verify_bundle` | 4 | 7,075 | 15,544 | 15,544 | 15,544 |
+
+Recovery reaped cancelled check / verify / simplify / speculative trial calls in 118 / 116 / 115 / 111 ms. Checks after worker and server crashes recovered in 495 and 516 ms. The healthy sibling stayed warm (1 ms in each case).
+
+The [process monitor](scripts/metrics.mjs) observed 1,663 descendant identities during soak. Separate sample peaks: 8 Lean processes, 147 tree-wide FDs, 19,485 MiB RSS, 8,478 MiB PSS, 4 scratch directories and 98.77 MiB of files. RSS duplicates shared pages. Up to three PSS readings were unavailable in a sample and up to three transient zombies were seen. The server had 37 FDs ready, 25 after session removal, 25/25/21/21 across four more cycles and 21 after reload. **Zero owned Lean processes, helpers, guards, Bubblewrap children, zombies and scratch directories** remained at removal and reload or after each of the three interop sessions. The harness also required observed descendants to disappear after server exit. This is bounded teardown evidence, not a claim about other sessions on the host.
+
+### Bundle failures found and retested
+
+Earlier attempts and diagnostics are retained separately under the same evidence root, outside the repository. They are not runtime inputs.
+
+| Observed failure | Correction and check |
+| --- | --- |
+| An impossible premise behind a leading `let` was absent from the witness obligation. A narrower allowed-axiom list did not constrain the witness. | Expose head β/ζ redexes before taking each binder. Check the witness's own axiom dependencies against the declared restriction. Rehashed substitutions and the original counterexamples now fail. |
+| A comparison could link an original with a rehashed, false witness digest. Failed elaboration was reported as analyzed. | Reproduce the checked original and witness before linking; require successful analysis rather than merely an analysis response. |
+| Overlapping CRLF sequences changed on replay. An unpaired surrogate could replace a valid U+FFFD revision. The TS calendar validator accepted year zero. | Keep the original text separately from compiler input, reject malformed Unicode before hashing and match Research Factory's supported years. The live validator and local parser agreed on 38 document cases and six additional timestamp cases. |
+| A project-profile challenge could change during a core witness check. A helper-policy or detached Mathlib revision change during the final kernel run could go unnoticed. | Revalidate all participating profiles and the policy at publication. Include Mathlib HEAD in non-core freshness checks, not as a host stamp in portable identities. The tests change a disposable project and simulate manifest and HEAD drift in memory; neither modifies the installation. |
+| Cancellation could start a project copy or wait for a file hash. Repeated receipts retained an entire library inventory each. | Check cancellation before copying, pass the signal into reads/streams, reconstruct the environment on receipt lookup and clear receipts on close. The pre-snapshot cancellation control observed zero copies; its successful control made at least two. |
+| Malformed original/witness combinations could prompt before failing. | Separate persisted-document validity from replay eligibility. The V2 tests include failed originals, explicit and implied witness target counts, reordered targets and invalid binder permutations. Actual binder counts and dependencies are checked by Lean after approval. |
+| The first run passed 44 tests, native, bench and permissions, then failed the warm-sibling assertion in recovery. | The diagnostic showed a good, unchanged but cold sibling after a four-way burst on a three-slot host. Re-establish the sibling after pressure, then test uninterrupted reuse across cancellation and crashes. The corrected run (`gauntlet2/`) passed 48 tests and every driver, including README and interop, before the last preflight and policy checks were added. |
+
+### Independent bundle reviews
+
+Fresh GPT-6.3 Astra `#max` reviewers examined the integrated code, then the final change to Mathlib freshness and argument validation. Review was read-only. The lead ran the commands, reproduced counterexamples and checked the fixes. The input manifests identify all source and test snapshots, not proof receipts.
+
+```text
+STATUS: complete
+BASELINE: edbe19dd39edc3a545870a5733c2a0ec1438640e; new bundle files absent
+CURRENT: uncommitted; gauntlet3/inputs.sha256 → gauntlet4/inputs.sha256
+INCLUDED_PATHS:
+- src/environment.ts, src/lsp.ts, src/sandbox.ts, src/server.ts, src/service.ts, src/verify.ts
+- src/bundle.ts, src/bundle-schema.ts, lean/Witness.lean
+- Final delta: src/server.ts, src/environment.ts, src/bundle-schema.ts, scripts/permissions.mjs, test/bundle.test.ts
+CONTEXT_PATHS:
+- lean/Admissions.lean, lean/Export.lean, lean/Audit.lean, src/capacity.ts, src/transport.ts, src/simplify.ts
+- test/authorization.test.ts, test/bundle-schema.test.ts, test/bundle-witness.test.ts, scripts/interop.mjs, scripts/provision.sh
+CONTEXT_BASELINES:
+- Per-path SHA-256s in the two manifests; test/bundle.test.ts and scripts/permissions.mjs became reviewed changes in the final delta.
+EXCLUSIONS:
+- External repositories, installation internals and live execution; separately checked by the lead.
+MODES:
+- contract: complete — proof and witness soundness, owner challenge vs embedded statement
+- correctness: complete — JSON contract, source identity and comparison replay
+- concurrency: complete — lifecycle, freshness, resource retention and cancellation
+FINDINGS:
+- No unresolved findings. REV-contract-1–2, REV-correctness-1–4 and REV-concurrency-1–5 resolved as above.
+COVERAGE:
+- Exported declaration graph, both kernels, witness telescope and constants, replayed inputs and final publication.
+GAPS: none for the requested static scope
+```
+
+```text
+STATUS: complete
+COMPONENTS:
+- src/server.ts, src/service.ts, src/bundle-schema.ts — V2 Effect plugin, typed tools and session dispatch
+SCHEMA_EVIDENCE:
+- https://opencode.ai/v2/docs/build/plugins — package entrypoint
+- https://opencode.ai/docs/build/plugins/effect — scoped transform and lifecycle
+- https://opencode.ai/docs/permissions — action and canonical directory resource
+- Installed @opencode/plugin and @opencode/schema 2.5.1 declarations — tool options, cancellation and permission assertions
+CHECKS:
+- F1–F8 resolved. npm run typecheck and npm run permissions passed, including 23 malformed calls before approval.
+GAPS: none for component review; the public client rather than the visual TUI exercised approvals
+```
+
+### Bundle production wiring audit
+
+The independent Astra `#max` auditor traced the uncommitted code and reviewed the final run evidence. The lead checked the cited paths, ran the integrations and verified the two manifests. The model was scripted; the OpenCode plugin, sandboxes, proof checkers and consumers were real.
+
+```text
+STATUS: pass
+FEATURE: Native Lean bundle export, persisted JSON replay and formal-only consumer binding.
+AUDITOR: tooling-worker (production-wiring-audit)
+HIGHEST_PROVEN_STAGE: PERSISTED/EXPOSED
+STAGES:
+- DECLARED: proven — package.json:6–7,19–23 and src/server.ts:38–111, eight tools including export and replay.
+- LOADED: proven — scripts/native.mjs:80–130 and scripts/session.mjs:46–80, isolated OpenCode 2.5.1; scripts/soak.mjs:89–92, all six sessions see eight tools.
+- WIRED: proven — src/server.ts:152–208 → src/service.ts:116–157 → src/bundle.ts:144–248. src/verify.ts:140–189 and lean/Audit.lean:105–142 audit the export and require both kernels; src/lsp.ts:129–138 is not proof authority.
+- ENABLED: proven — src/server.ts:159–190 and scripts/permissions.mjs:14–25,33–85, explicit directory approval, separate replay denial and 23 invalid inputs rejected before prompting.
+- EXERCISED: proven — scripts/interop.mjs:30–64 and src/bundle.ts:198–246, real source, caller persistence and two fresh receipt-free replays. gauntlet4/readme.log covers the linked comparison.
+- OUTCOME: proven — gauntlet4/interop.log, 7,548 declarations and the same export in both runs. src/bundle.ts:103–123 and lean/Witness.lean:34–49 check the witness. Embedded-only audit, trusted match and README comparison returned the expected distinct results.
+- PERSISTED/EXPOSED: proven — scripts/interop.mjs:49–51,66–100, live4/Bayes.bundle.json passed RF validation, canonical hashing and the separate exact-file binding. Empirical substitution was refused.
+FINDINGS:
+- None.
+COVERAGE:
+- Native execute → session service → dual-kernel replay → persisted JSON → rf_kit/commit.py:264–299 and src/epistemic/bind.ts:719–816,879–891 in the consumer checkouts. scripts/session.mjs:81–101,112–120 checked teardown.
+GAPS:
+- None for the isolated-server, same-installation claim. No global registration, second machine, numerical implementation or empirical transfer was tested.
+```
 
 ## Simplification and statement matching
 
-Call `tools.lean.simplify({rev})` or pass `{code, profile?, imports?}` directly. `target` selects a fully qualified theorem. No initialization, registration of a baseline or prior verification is required. You can start with `check`, `simplify` **or a successful inline `verify`** and pass the returned `rev` to another tool. The original `rev`, `ok` and `diagnostics` describe the input. `candidate` is either `null` or `{rev, code, edits}`; both revisions remain usable. Apply the edits to the **original** source, from last to first. Positions count UTF-16 code units, starting at zero, excluding the injected import lines. Source line endings are normalized to LF.
+Call `tools.lean.simplify({rev})` or pass `{code, profile?, imports?}` directly. `target` selects a fully qualified theorem. No initialization, registration of a baseline or prior verification is required. You can start with `check`, `simplify` **or a successful inline `verify`** and pass the returned `rev` to another tool. The original `rev`, `ok` and `diagnostics` describe the input. `candidate` is either `null` or `{rev, code, edits}`; both revisions remain usable. Apply the edits to the **original** source, from last to first. Positions count UTF-16 code units, starting at zero, excluding the injected import lines. CRLF is normalized to LF for elaboration; raw source identities remain distinct.
 
 The interactive and verification paths deliberately do different work:
 
@@ -43,6 +256,8 @@ The interactive and verification paths deliberately do different work:
 | `simplify({rev, mode?, target?})` | Findings and an optional re-elaborated draft, **not** verification |
 | `verify({rev, against?, order?})` | Independent export audit; optionally compare with an earlier receipt. Alternatively choose `targets` or a configured `challenge` |
 | `present({receipt})` | Checked evidence, submitted Lean and Markdown, with optional informal `summary` and `latex` |
+| `export_bundle({receipt})` | Portable JSON for an uncompared proof; see [other forms](#proof-bundles) |
+| `verify_bundle({bundle})` | Fresh replay of the exported proof, independent of session receipts |
 
 - `mode: "analyze"` reads completed Lean command snapshots without editing the submitted proof. Findings carry a target, kind, range and message. `unusedHypothesis` examines the elaborated proof, not textual occurrences. `generatedName` flags names such as `x_1` and `«aux✝»`; `shadow` checks the local context. `binderOrder` looks for explicit binders of the same type that first occur in reverse order in the conclusion. `complexity` flags eight or more parameters or top-level steps, or a nested proof spanning at least five lines. `opaqueExpression` highlights explicit equality transports such as `Eq.mp`. These are prompts for judgment, not a complete linter. `suggestion` exposes Lean's own whole-step `TryThis` text from tactics such as `simp?` and `exact?`. The tool doesn't inject potentially expensive `exact?` searches into every proof.
 - `redundantImports` lists extra imports already reached from the profile in Lean's import graph. Try omitting them in a new inline submission and verify it. For instance, the `core` profile imports `Lean`, so `Lean.Meta` and `Init` were reported as redundant; a fresh receipt comparison passed after omitting both. A module with no obvious constants may supply syntax, tactics or instances. The cleaner doesn't change the worker's imports, reorder declarations, invent domain names or remove public hypotheses.
@@ -56,6 +271,8 @@ The auditor compares every original target by name, with matching universe param
 An unrestricted proof of `P ↔ Q` would be useless: once both theorems are proved, `⟨fun _ => proofQ, fun _ => proofP⟩` works even for unrelated statements. The [adversarial tests](test/equivalence.test.ts) instead require rejection of a changed conclusion with such a bridge, altered definitions, invalid dependent permutations, dropped conditions, missing targets, forbidden axioms and admissions. Expired or foreign handles cannot establish a comparison.
 
 ### A worked cleanup
+
+The example timings here and the radar, latency, concurrency and recovery tables below describe the **pre-bundle simplification baseline**, not the current bundle run.
 
 The [native driver](test/battle.js) starts with this proof:
 
@@ -189,7 +406,7 @@ In a separate native check, a session acquired original and cleaned revisions an
 - **Worker supervision.** Bubblewrap can keep protocol pipes open after a child loses them. The PID guard checks both descriptor identities, handles a thread outliving its leader, and reaps a normal exit before confirming a lost pipe. Small fixture budgets exercise private-memory and scratch exhaustion without filling the host. The guard samples at 50 ms; this is not a proof deadline.
 - **Approvals and shutdown.** Promise-based permission assertions left stale prompts on interruption; issuing `reject` as cleanup could cancel unrelated approvals. The scoped Effect now withdraws the pending assertion itself. An explicit matching `location.shutdown` handler also stopped live tactics that outlasted a reload during early tests.
 
-## December 13 checks and review
+## December 13 simplification checks and review (before bundles)
 
 Base: `11a5c70051335d71df8ea3fb14041ec5ba5bf642`. The implementation and tests are working-tree changes, not part of that commit. `TMPDIR="$PWD/.local" bash scripts/helpers.sh` rebuilt the helpers. All ten entries in `.local/helpers.sha256` passed. The run manifest separately includes both interactive plugins.
 
@@ -250,7 +467,7 @@ The baseline soak ran separately and exited successfully. Its raw result has SHA
 `check.ok` means interactive elaboration succeeded, not that a proof is complete. `verify` compiles the submission again in a fresh sandbox. It returns a receipt only for these two results:
 
 - **`audited`**: All new exported declarations, including unused private helpers, are audit roots. A separate auditor walks their types, values (including opaque bodies), inductive families, constructors and recursor rules. Missing references fail the audit. Only `propext`, `Classical.choice` and `Quot.sound` are permitted axioms. Both `leanchecker --silent --from-export` and `lean4lean --import` must accept the same export.
-- **`verified`**: The audit also matches a separately configured challenge. The plugin option `challenges` maps an ID to `{profile, imports?, code, targets}`. The caller supplies the ID, not the challenge body or targets. Lake's comparator checks theorem signatures and the definitions they depend on. The placeholders in [the challenge fixtures](test/challenges.ts) specify obligations, not proofs.
+- **`verified`**: The audit also matches a separately configured challenge. The plugin option `challenges` maps an ID to `{profile?, imports?, code, targets, publish?}`. The caller supplies the ID, not the challenge body or targets. `publish` controls whether the challenge code may be included in a [portable bundle](#proof-bundles). Lake's comparator checks theorem signatures and the definitions they depend on. The placeholders in [the challenge fixtures](test/challenges.ts) specify obligations, not proofs.
 
 `present` renders the source and evidence for a receipt. Use `evidence.statements` for the kernel types; summaries and LaTeX are informal. Receipts bind the revision, environment, audit policy, target set, export digest and any challenge identity. They record a past result, not the current filesystem. Recheck after changing dependencies.
 

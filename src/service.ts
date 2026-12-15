@@ -4,11 +4,15 @@ import { Workers, type Position, type Query } from "./lsp.ts"
 import type { SimplifyOptions } from "./simplify.ts"
 import { Verifier, type AuditInput, type Challenge } from "./verify.ts"
 import { capacity } from "./capacity.ts"
+import { exportBundle, verifyBundle, type ExportOptions } from "./bundle.ts"
+import type { Bundle } from "./bundle-schema.ts"
 
 export class LeanService {
   #project: string
   #workers = new Workers()
   #revisions = new Map<string, Revision>()
+  #simplified = new Set<string>()
+  #challenges: Record<string, Challenge>
   #verifier: Verifier
   #shutdown = new AbortController()
   #active = new Set<Promise<unknown>>()
@@ -17,6 +21,7 @@ export class LeanService {
     this.#project = realpathSync(project)
     if (this.#project !== project) throw Error("Use the approved canonical project directory")
     this.#verifier = new Verifier(project, challenges)
+    this.#challenges = structuredClone(challenges)
   }
 
   #existing(key: string) {
@@ -82,7 +87,10 @@ export class LeanService {
       s.throwIfAborted()
       this.#fresh(rev)
       this.#revisions.set(rev.rev, rev)
-      if (edited) this.#revisions.set(edited.rev, edited)
+      if (edited) {
+        this.#revisions.set(edited.rev, edited)
+        this.#simplified.add(`${rev.rev}:${edited.rev}`)
+      }
       return result
     })
   }
@@ -105,9 +113,54 @@ export class LeanService {
   present(input: Parameters<Verifier["present"]>[0], signal?: AbortSignal) {
     return this.#run(signal, async () => this.#verifier.present(input))
   }
+  export_bundle(input: ExportOptions & Partial<Source> & { rev?: string; receipt?: string; targets?: string[];
+      challenge?: string }, signal?: AbortSignal) {
+    return this.#run(signal, async s => {
+      const options = structuredClone(input)
+      const { receipt, challenge, targets } = options
+      let record: ReturnType<Verifier["record"]>
+      if (receipt !== undefined) {
+        if ([options.rev, options.code, options.imports, options.profile, challenge, targets].some(v => v !== undefined))
+          throw Error("Receipt already determines source and targets")
+        record = this.#verifier.record(receipt)
+      } else {
+        if (challenge !== undefined && targets) throw Error("Choose targets or challenge")
+        if (options.original) throw Error("A comparison requires a receipt")
+        if (typeof options.witness === "object" && targets && targets.length !== 1)
+          throw Error("A witness requires exactly one target")
+        const source = this.#resolve(options)
+        // Inline export can preserve rejected/incomplete outcomes too. It
+        // never creates a hidden live receipt or publishes a revision.
+        const evidence = await capacity.run(s, () =>
+          new Verifier(this.#project, this.#challenges).verify(source, {targets, challenge}, s))
+        record = { source, evidence, challenge }
+      }
+      const {source, evidence} = record
+      this.#fresh(source)
+      const comparison = evidence.comparison
+      const previous = comparison && this.#verifier.record(comparison.receipt)
+      const simplified = previous && this.#simplified.has(`${previous.evidence.rev}:${source.rev}`)
+      const analysis = options.analyze && (await this.#workers.simplify(source, {mode:"analyze"}, s)).result
+      const {findings, blocked, redundantImports} = analysis || {findings:[], blocked:[], redundantImports:[]}
+      const readability = { analyzed:!!analysis && analysis.ok, findings, blocked, redundantImports,
+        simplifiedFromExportHash: simplified ? comparison!.exportHash : null }
+      const bundle = await capacity.run(s, () => exportBundle(this.#project, this.#challenges, this.#verifier,
+        record, options, readability, s))
+      this.#fresh(source)
+      return bundle
+    })
+  }
+  verify_bundle(input: { bundle: Bundle; original?: Bundle }, signal?: AbortSignal) {
+    return this.#run(signal, s => {
+      const {bundle, original} = structuredClone(input)
+      return capacity.run(s, () => verifyBundle(this.#project, this.#challenges, bundle, original, s))
+    })
+  }
   async close() {
     this.#shutdown.abort()
     await Promise.allSettled([...this.#active, this.#workers.close()])
     this.#revisions.clear()
+    this.#simplified.clear()
+    this.#verifier.clear()
   }
 }

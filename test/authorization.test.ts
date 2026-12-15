@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { scratch } from "../src/scratch.ts"
 import { join } from "node:path"
 import type { Plugin, Tool } from "@opencode/plugin/effect"
 import { Effect, Exit, Scope, Stream } from "effect"
@@ -63,7 +63,7 @@ test("a stopped, moved or unloaded call cannot start work on another project", a
   assert.equal(requests, 0)
   await assert.rejects(call(new AbortController().signal), /project changed/)
   assert.equal(requests, 1)
-  const root = await mkdtemp(join(tmpdir(), "permissions-"))
+  const root = await mkdtemp(join(scratch(), "permissions-"))
   t.after(() => rm(root, {recursive:true,force:true}))
   directory = join(root,"a\\b")
   await mkdir(directory)

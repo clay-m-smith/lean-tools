@@ -478,3 +478,22 @@ The baseline soak ran separately and exited successfully. Its raw result has SHA
 - Idle workers can be evicted; revisions and receipts remain in session memory until retirement. Long sessions can retain increasing amounts of source and evidence. The queue and sampled guard are not OS-wide CPU, process or memory limits. A nonterminating call retaining both pipes can require interruption.
 - Lean runs without access to the host network or home. Host mounts are read-only. Unlike interactive workers, fresh compiler processes have private writable temporary storage for module artifacts. The PID guard samples anonymous memory and swap, not large shared library mappings.
 - Approvals used the real server and public client, not visual TUI interaction. Each `lean_<operation>` checks the canonical project directory, not the proof text. OpenCode's default policy can allow new actions. Set explicit [V2 permission rules](https://opencode.ai/docs/permissions) for `lean_*`, using `ask` or `deny` outside trusted projects. The tests require no changes to global configuration, shell startup or default toolchains.
+
+## Local MCP and scratch checks
+
+Run `npm test` for the combined suite or `node --test test/mcp.test.ts`
+for the stdio contract. The latter launches real child processes, swaps a
+project directory, checks fresh sessions, alters proof documents and kills
+each independent kernel in turn. Its failure injection uses a test-only
+Node preload. It checks cancellation, SIGTERM and EOF cleanup. For the
+OpenCode integration, run `node scripts/native.mjs test/smoke.js` and
+`npm run permissions` using the offline scripted provider.
+
+Host audits, witnesses, library snapshots and fixtures use an explicit
+absolute disk-backed `TMPDIR` or fall back to `.local/scratch` in the
+installation. Linux tmpfs and ramfs are refused for host scratch. Build
+scripts isolate compiler intermediates in temporary directories under
+`.local` and clean them on exit. Bubblewrap keeps its private size-limited
+memory mounts so the compiler cannot write directly to the host. Resource
+limits apply per process. Forced termination with SIGKILL can leave host
+scratch behind.

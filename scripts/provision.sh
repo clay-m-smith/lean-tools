@@ -2,6 +2,7 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 cd "$ROOT"
+build_scratch
 mkdir -p .local/{home,logs}
 log() { printf '%s (+%ss) %s\n' "$(date -u +%FT%TZ)" "$SECONDS" "$*"; }
 log "Provisioning"

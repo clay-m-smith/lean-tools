@@ -47,3 +47,55 @@ Provisioning installs Lean 4.36.0, downloads the matching Mathlib cache, and bui
 To [load the plugin](https://opencode.ai/docs/build/plugins#load), add the checkout’s absolute path to `plugins` in your project’s `opencode.jsonc`, for example `"plugins": ["/absolute/path/to/lean-tools"]`.
 
 See [TESTING.md](TESTING.md) for permissions, verification details, and benchmarks.
+
+## T3 Code via local stdio MCP
+
+After provisioning, launch the checkout directly with Node 24+ or its
+`lean-tools-mcp` bin. Use a separate process per trusted session. This
+example authorizes this checkout for audits. Replace both paths as needed.
+
+```json
+{
+  "command": "/usr/bin/node",
+  "args": ["/home/csmith/projects/lean-tools/src/mcp.ts"],
+  "env": {
+    "LEAN_MCP_PROJECT": "/home/csmith/projects/lean-tools",
+    "LEAN_MCP_APPROVE": "1",
+    "NODE_DISABLE_COMPILE_CACHE": "1"
+  }
+}
+```
+
+The operator grants all eight tools for one canonical, existing project
+directory at launch. Missing approval or root prevents startup. A directory
+identity change invalidates the session. Keep the launch configuration,
+installation and project inputs under trusted control. A client with shell
+access to modify them can undermine these guarantees. OpenCode users should
+keep the V2 plugin and its per-call permissions.
+
+The server exposes `lean_check`, `lean_inspect`, `lean_search`, `lean_simplify`,
+`lean_verify`, `lean_present`, `lean_export_bundle` and `lean_verify_bundle`.
+Read `structuredContent.result` or parse the matching text response. Check
+`isError` first. A completed call can report a rejected or incomplete proof.
+Send JSON objects to `lean_verify_bundle` as `{bundle, original?}`. Only
+bundles are portable. Receipts, revisions and workers belong to one process.
+
+For owner verification, the operator can additionally set
+`LEAN_MCP_CHALLENGE` to a JSON string such as
+`{"id":"identity","targets":["identityN"],"code":"theorem identityN (n : Nat) : n = n := by sorry"}`.
+This example specifies the statement to match. Supply a real proof as the
+solution. Optional fields are `profile`, `imports` and `publish`. Publishing
+allows the challenge source to travel with matching-context bundles.
+Tool arguments cannot choose the challenge. Direct verification and inline
+export use it automatically unless given targets or a comparison. Receipt
+exports preserve the original evidence.
+
+Only fresh verification or replay against a matching operator challenge
+with both kernels can establish `verified`. An embedded challenge alone earns
+at most `audited`. Presentation and receipt export describe prior evidence.
+All results set `dischargesEmpiricalClaim` to false.
+
+The adapter accepts 16 MiB per input line and up to eight concurrent calls.
+Inspect up to 32 positions per call. Restart after 256 calls or 32 MiB of cumulative call input. Closing stdin
+or terminating the process cancels active work. Keep each client connected
+until it receives the responses it needs.

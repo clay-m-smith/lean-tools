@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { scratch } from '../src/scratch.ts';
 import { join, resolve } from 'node:path';
 import { formulas } from '../test/formulas.ts';
 import { challenges } from '../test/challenges.ts';
@@ -84,7 +84,7 @@ const provider = scriptedProvider(key, programs);
 // Also act as a rejecting proxy for incidental non-loopback client traffic.
 provider.on('connect', (_req, socket) => socket.destroy());
 
-const root = await mkdtemp(resolve(tmpdir(), 'lean-native-'));
+const root = await mkdtemp(resolve(scratch(), 'lean-native-'));
 const cwd = join(root, 'project');
 const env = {
   PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'),

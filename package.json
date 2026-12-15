@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": { ".": "./src/server.ts", "./server": "./src/server.ts" },
+  "bin": { "lean-tools-mcp": "./src/mcp.ts" },
   "engines": { "node": ">=24", "opencode": ">=2.5.1 <3" },
   "scripts": {
     "provision": "bash scripts/provision.sh",

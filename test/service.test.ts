@@ -5,7 +5,7 @@ import { channel } from "node:diagnostics_channel"
 import { EventEmitter } from "node:events"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { createServer } from "node:net"
-import { tmpdir } from "node:os"
+import { scratch } from "../src/scratch.ts"
 import { join } from "node:path"
 import { LeanService } from "../src/service.ts"
 import { digest, environment } from "../src/environment.ts"
@@ -148,7 +148,7 @@ test("admissions are elaborated, not guessed from macro or local identifier spel
   }
 })
 test("actually reproduce lean4#15226 on imports and reject the hidden dependency", async t => {
-  const project = await mkdtemp(join(tmpdir(),"cycle-"))
+  const project = await mkdtemp(join(scratch(),"cycle-"))
   const work = join(project,".lake/build/lib/lean")
   const s = new LeanService(project)
   t.after(async()=>{await s.close(); await rm(project,{recursive:true,force:true})})
@@ -234,7 +234,7 @@ test("a worker launch without pipes and exhausted stream budgets fail locally", 
   child.emit("error", Error("EMFILE"))
   await assert.rejects(transport.request("initialize",{}), /pipes/)
   const env = environment(process.cwd(),"core"), signal = new AbortController().signal
-  const dir = await mkdtemp(join(tmpdir(),"stream-"))
+  const dir = await mkdtemp(join(scratch(),"stream-"))
   t.after(()=>rm(dir,{recursive:true,force:true}))
   for(const output of [undefined,join(dir,"overflow")]){
     await assert.rejects(run(env, ["lean","--version"],signal,{output,budget:1}),/capacity/)
@@ -243,7 +243,7 @@ test("a worker launch without pipes and exhausted stream budgets fail locally", 
 })
 
 test("project profile refuses nonregular library entries", async t => {
-  const project = await mkdtemp(join(tmpdir(),"ipc-"))
+  const project = await mkdtemp(join(scratch(),"ipc-"))
   const lib = join(project,".lake/build/lib/lean")
   await mkdir(lib,{recursive:true})
   const server = createServer()

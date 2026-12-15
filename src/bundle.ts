@@ -1,5 +1,5 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { scratch } from "./scratch.ts"
 import { join } from "node:path"
 import { allowedAxioms, bundleHash, bundleSchema, canonical, replayableSchema, replaySchema, type Bundle } from "./bundle-schema.ts"
 import { digest, environment, local, pin, profiles, revision, type Profile, type Revision } from "./environment.ts"
@@ -104,7 +104,7 @@ async function withWitness(project: string, rev: Revision, targets: string[], wi
     proof: (path?: string) => Promise<Evidence>, signal: AbortSignal, permitted: readonly string[] = allowedAxioms) {
   if (!witness) return { evidence: await proof(), witnessExportHash: undefined }
   if (targets.length !== 1) throw Error("A witness requires exactly one target")
-  const work = await mkdtemp(join(tmpdir(), "audit-witness-"))
+  const work = await mkdtemp(join(scratch(), "audit-witness-"))
   try {
     const evidence = await proof(join(work, "proof.ndjson"))
     successful(evidence)

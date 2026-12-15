@@ -4,7 +4,7 @@ import { channel } from "node:diagnostics_channel"
 import syncFs, { writeFileSync } from "node:fs"
 import fs, { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { syncBuiltinESMExports } from "node:module"
-import { tmpdir } from "node:os"
+import { scratch } from "../src/scratch.ts"
 import { join } from "node:path"
 import test from "node:test"
 import { bundleHash, type Bundle } from "../src/bundle-schema.ts"
@@ -156,6 +156,12 @@ test("replay rechecks the helper policy and Mathlib pin after the kernels finish
   try {
     await assert.rejects(s.verify_bundle({bundle}),/policy mismatch/)
     assert.ok(changed)
+    changed = false
+    const live = await s.verify({code})
+    assert.ok(changed)
+    assert.equal(live.status,"incomplete")
+    assert.equal(live.receipt,null)
+    assert.match(live.diagnostics.join(" "),/policy mismatch/)
     input = "head"
     changed = false
     await assert.rejects(s.verify_bundle({bundle}),/Stale .*environment/)
@@ -199,11 +205,13 @@ test("a comparison links two checked exports, never a portable live handle", asy
 })
 
 test("project replay can move between checkouts, but not change library bytes", async t => {
-  const projects = await Promise.all([1,2].map(()=>mkdtemp(join(tmpdir(),"bundle-project-"))))
+  const base = await mkdtemp(join(scratch(),"bundle-project-"))
+  const projects = [join(base,"a"),join(base,"b")]
+  t.after(()=>rm(base,{recursive:true,force:true}))
+  for (const dir of projects) await mkdir(dir)
   const [s,reader] = projects.map(p=>new LeanService(p))
   t.after(async()=>{
     await Promise.all([s.close(),reader.close()])
-    await Promise.all(projects.map(p=>rm(p,{recursive:true,force:true})))
   })
   const [a,b] = projects.map(p=>join(p,".lake/build/lib/lean"))
   for (const dir of [a,b]) await mkdir(dir,{recursive:true})
@@ -244,11 +252,12 @@ test("replay snapshots mutable input, closes during compilation, and never reviv
 })
 
 test("a project challenge must stay current through the last core witness check", async t => {
-  const dir = await mkdtemp(join(tmpdir(),"bundle-owner-"))
+  const dir = await mkdtemp(join(scratch(),"bundle-owner-"))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
   const lib = join(dir,".lake/build/lib/lean")
   await mkdir(lib,{recursive:true})
   const s = new LeanService(dir,{identity:{...challenge,profile:"project"}})
-  t.after(async()=>{await s.close(); await rm(dir,{recursive:true,force:true})})
+  t.after(()=>s.close())
   const witness = {theoremName:"sample",witnessCode:"theorem sample (Q : Prop) (k : ∀ _ : Nat, Q) : Q := k 0"}
   const request = {code,challenge:"identity",witness}
   const bundle = await s.export_bundle(request)

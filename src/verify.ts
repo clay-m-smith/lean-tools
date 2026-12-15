@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { scratch } from "./scratch.ts"
 import { join } from "node:path"
 import { z } from "zod"
 import { digest, environment, local, pin, revision, root, type Revision, type Source } from "./environment.ts"
@@ -28,7 +28,7 @@ export type Evidence = {
 
 export async function hashFile(path: string, signal: AbortSignal) {
   const hash = createHash("sha256")
-  for await (const chunk of createReadStream(path, {signal})) hash.update(chunk)
+  for await (const chunk of createReadStream(path, {signal, highWaterMark:1024 * 1024})) hash.update(chunk)
   return hash.digest("hex")
 }
 
@@ -120,7 +120,7 @@ export class Verifier {
       axioms: [], visited: 0, receipt: null, exportHash: null, ms: 0
     }
     signal.throwIfAborted()
-    const base = await mkdtemp(join(tmpdir(), "audit-"))
+    const base = await mkdtemp(join(scratch(), "audit-"))
     try {
       const work = join(base, "proof")
       await mkdir(work)
@@ -147,7 +147,13 @@ export class Verifier {
       if (trusted) {
         if (spec && "rev" in trusted)
           evidence.challenge = digest(JSON.stringify([input.challenge, trusted.rev, spec.targets]))
-        const reference = await build(base, "challenge", trusted, signal, !!original)
+        // Compiler and exporter errors can quote arbitrary fragments of a
+        // private contract. Redact before evidence is hashed or serialized.
+        const reference = await build(base, "challenge", trusted, signal, !!original).catch(error => {
+          signal.throwIfAborted()
+          if (spec && !spec.publish) throw Error("Private owner challenge failed to build")
+          throw error
+        })
         if (evidence.targets.some(t => !reference.theorems.includes(t))) throw Error("Missing reference theorem")
         // Do not retain giant exports or trust re-elaboration of the same source.
         // Require byte identity with what both kernels actually checked.
@@ -176,6 +182,7 @@ export class Verifier {
         if (result.code) throw Error(`${kernel[0]} failed (${result.code}): ${result.stderr}\n${result.stdout}`)
         evidence.kernels.push(kernel[0])
       }
+      if (await policyHash(signal) !== evidence.policy) throw Error("Verifier policy mismatch after replay")
       for (const input of trusted ? [rev,trusted] : [rev])
         if (environment(this.#project, input.profile).id !== input.env.id) throw Error("Stale environment")
       // Only the private bundle verifier asks to retain the exact checked bytes

@@ -26,18 +26,35 @@ function fail(message: string): never {
 }
 
 // ---- startup configuration -------------------------------------------------
-if (process.env.LEAN_MCP_APPROVE !== "1") fail("LEAN_MCP_APPROVE=1 is required to expose Lean tools for LEAN_MCP_PROJECT")
-const project = process.env.LEAN_MCP_PROJECT ?? ""
-if (!project || !isAbsolute(project) || project === "/" || project.includes("\\") || project.includes("\0"))
-  fail("LEAN_MCP_PROJECT must be an absolute, non-root POSIX path")
-function identity() {
-  const real = realpathSync(project)
-  const st = statSync(real, {bigint:true})
-  if (real !== project || !st.isDirectory()) throw Error("Project is not its own canonical directory")
+if (process.env.LEAN_MCP_APPROVE !== "1") fail("LEAN_MCP_APPROVE=1 is required to expose Lean tools")
+// An explicit pin always wins, even if invalid. Never fall back to a broader
+// scope, or accept a client-provided root, PWD or initialization hint.
+const exact = process.env.LEAN_MCP_PROJECT
+const projectsRoot = exact === undefined ? process.env.LEAN_MCP_PROJECTS_ROOT : undefined
+if (exact === undefined && !projectsRoot) fail("Set LEAN_MCP_PROJECT or LEAN_MCP_PROJECTS_ROOT")
+const project = exact ?? process.cwd()
+
+function directoryIdentity(path: string) {
+  if (!isAbsolute(path) || path === "/" || path.includes("\\") || realpathSync.native(path) !== path)
+    throw Error("Expected a canonical non-root POSIX directory")
+  const st = statSync(path, {bigint:true})
+  if (!st.isDirectory()) throw Error("Expected a directory")
   return `${st.dev}:${st.ino}`
 }
+
+function identity() {
+  const pinnedProject = directoryIdentity(project)
+  if (projectsRoot === undefined) return pinnedProject
+  const parent = directoryIdentity(projectsRoot)
+  if (!project.startsWith(projectsRoot + "/") || realpathSync.native(".") !== project)
+    throw Error("Working directory outside approved projects root")
+  return `${parent}/${pinnedProject}`
+}
 let pinned: string
-try { pinned = identity() } catch { fail("LEAN_MCP_PROJECT must be an existing canonical directory (realpath unchanged)") }
+try { pinned = identity() } catch {
+  fail(exact === undefined ? "Launch inside a canonical non-root LEAN_MCP_PROJECTS_ROOT directory" :
+    "LEAN_MCP_PROJECT must be an existing canonical non-root directory")
+}
 
 const configured = z.strictObject({ ...challengeSchema.shape, id: str.trim().min(1).max(120).refine(id=>id !== "__proto__"), code:str.min(1), targets:str.min(1).array().min(1).refine(xs=>new Set(xs).size === xs.length) })
 type Configured = z.infer<typeof configured>

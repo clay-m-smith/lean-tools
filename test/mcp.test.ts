@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, rename, rm, symlink } from "node:fs/promises"
 import { readFileSync, statfsSync } from "node:fs"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
@@ -16,14 +16,19 @@ const owner = {id:"identity",code:code.replace("rfl","sorry"),targets:["identity
 const initialize = {protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"test",version:"1"}}
 const kernels = ["leanchecker","lean4lean"]
 
-async function client(t: TestContext, challenge?: typeof owner, preload?: string) {
+const entry = join(import.meta.dirname,"../src/mcp.ts")
+async function client(t: TestContext, challenge?: typeof owner, preload?: string, mode:"exact"|"global"|"both"="exact") {
   const dir = await mkdtemp(join(scratch(),"rpc-"))
-  const project = join(dir,"project")
+  const root = join(dir,"projects")
+  const project = join(root,"project")
   const tmp = join(dir,"scratch")
-  await mkdir(project)
+  await mkdir(project,{recursive:true})
   await mkdir(tmp)
-  const child = spawn(process.execPath,[...preload ? ["--import", "data:text/javascript,"+encodeURIComponent(preload)] : [],"src/mcp.ts"],{
-    env:{PATH:process.env.PATH,TMPDIR:tmp,NODE_DISABLE_COMPILE_CACHE:"1",LEAN_MCP_PROJECT:project,
+  const child = spawn(process.execPath,[...preload ? ["--import", "data:text/javascript,"+encodeURIComponent(preload)] : [],entry],{
+    cwd:mode === "global" ? project : process.cwd(),
+    env:{PATH:process.env.PATH,TMPDIR:tmp,NODE_DISABLE_COMPILE_CACHE:"1",
+      LEAN_MCP_PROJECT:mode === "global" ? undefined : project,
+      LEAN_MCP_PROJECTS_ROOT:mode === "exact" ? undefined : root,
       LEAN_MCP_APPROVE:"1",LEAN_MCP_CHALLENGE:challenge && JSON.stringify(challenge)}
   })
   const exit = once(child,"close")
@@ -67,7 +72,7 @@ async function client(t: TestContext, challenge?: typeof owner, preload?: string
   }
   assert.equal((await request("initialize",initialize)).result.protocolVersion,initialize.protocolVersion)
   send("notifications/initialized",{})
-  return {request,call,close,project,tmp,child,exit,send}
+  return {request,call,close,root,project,tmp,child,exit,send}
 }
 
 test("stdio refuses missing approval or root and malformed owner configuration",async()=>{
@@ -92,8 +97,55 @@ test("stdio pins directory identity and accepts no caller authority",async t=>{
   await c.close()
 })
 
+test("global mode pins the launch directory and its parent, ignoring client authority",async t=>{
+  const c = await client(t,undefined,undefined,"global")
+  const {rev,ok} = await c.call("check",{code})
+  assert.ok(ok)
+  for (const arg of [{project:c.root},{root:c.root},{cwd:c.root},{projectsRoot:c.root},
+    {LEAN_MCP_PROJECT:c.root},{challenge:owner},{challenge:owner.id}])
+    await c.call("verify",{rev,...arg},true)
+  const proof = await c.call("verify",{rev})
+  assert.equal(proof.status,"audited")
+  assert.deepEqual(proof.kernels,kernels)
+  // Preserve the project inode and path while replacing the approved parent.
+  await rename(c.root,c.root+".old")
+  await mkdir(c.root)
+  await rename(join(c.root+".old","project"),c.project)
+  await c.call("present",{receipt:proof.receipt},true)
+  await c.close()
+})
+
+test("global startup rejects escapes, root itself, ambiguous pins and symlinks",async t=>{
+  const dir = await mkdtemp(join(scratch(),"roots-"))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const root = join(dir,"projects"), sibling = root+"-other", project = join(root,"nested")
+  await mkdir(project,{recursive:true})
+  await mkdir(sibling)
+  await symlink(sibling,join(root,"escape"))
+  await symlink(root,join(dir,"alias"))
+  for (const [cwd,base,pin] of [[sibling,root],[join(root,"escape"),root],[root,root],
+    [project,"/"],[project,join(dir,"alias")],[project,"."],[project,root,""],[project,root,"/"],
+    [project,root,join(root,"escape")]]) {
+    const child = spawn(process.execPath,[entry],{cwd,env:{NODE_DISABLE_COMPILE_CACHE:"1",
+      LEAN_MCP_APPROVE:"1",LEAN_MCP_PROJECTS_ROOT:base,LEAN_MCP_PROJECT:pin,PWD:project}})
+    child.stdin.end()
+    const [status,signal] = await once(child,"close")
+    assert.equal(signal,null)
+    assert.equal(status,2,JSON.stringify({cwd,base,pin}))
+  }
+})
+
+test("explicit project wins even when launch cwd is outside the projects root",async t=>{
+  const c = await client(t,undefined,undefined,"both")
+  assert.ok((await c.call("check",{code})).ok)
+  await rename(c.project,c.project+".old")
+  await mkdir(c.project)
+  await c.call("check",{code},true)
+  await c.close()
+})
+
 test("all eight stdio tools, session isolation and adversarial owner replay",{timeout:120000},async t=>{
-  const a = await client(t,owner)
+  const a = await client(t,owner,undefined,"global")
   const tools = (await a.request("tools/list",{})).result.tools
   assert.deepEqual(tools.map((x:{name:string})=>x.name).sort(),
     ["check","export_bundle","inspect","present","search","simplify","verify","verify_bundle"].map(n=>"lean_"+n))
@@ -134,7 +186,7 @@ test("all eight stdio tools, session isolation and adversarial owner replay",{ti
   await a.call("verify_bundle",{bundle:skipped},true)
   await a.close()
 
-  const b = await client(t)
+  const b = await client(t,undefined,undefined,"global")
   await b.call("present",{receipt},true)
   await b.call("inspect",{rev,at:[]},true)
   const embedded = await b.call("verify_bundle",{bundle})

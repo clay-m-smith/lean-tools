@@ -66,6 +66,16 @@ example authorizes this checkout for audits. Replace both paths as needed.
 }
 ```
 
+For global registration, replace `LEAN_MCP_PROJECT` with
+`"LEAN_MCP_PROJECTS_ROOT": "/home/csmith/projects"`. Launch a new server
+with its working directory set to the intended project for each session.
+The physical working directory must be a strict descendant of the canonical
+projects root. The root itself, filesystem root and symlink escapes are
+refused. The server pins both directory identities. An explicit
+`LEAN_MCP_PROJECT` always takes precedence, even when invalid. No client
+argument or MCP roots notification can switch projects. Leave the global
+challenge unset unless the same contract applies to every project.
+
 The operator grants all eight tools for one canonical, existing project
 directory at launch. Missing approval or root prevents startup. A directory
 identity change invalidates the session. Keep the launch configuration,

@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { createReadStream } from "node:fs"
-import { link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises"
 import { scratch } from "./scratch.ts"
 import { join } from "node:path"
 import { z } from "zod"
@@ -27,9 +26,23 @@ export type Evidence = {
 }
 
 export async function hashFile(path: string, signal: AbortSignal) {
-  const hash = createHash("sha256")
-  for await (const chunk of createReadStream(path, {signal})) hash.update(chunk)
-  return hash.digest("hex")
+  signal.throwIfAborted()
+  const file = await open(path, "r")
+  try {
+    // update consumes the bytes synchronously. Reuse storage, never a digest:
+    // each policy check must still read every byte of the current files.
+    const hash = createHash("sha256")
+    const buffer = Buffer.allocUnsafe(1024 * 1024)
+    for (;;) {
+      signal.throwIfAborted()
+      const {bytesRead} = await file.read(buffer, 0, buffer.length, null)
+      signal.throwIfAborted()
+      if (!bytesRead) return hash.digest("hex")
+      hash.update(buffer.subarray(0, bytesRead))
+    }
+  } finally {
+    await file.close()
+  }
 }
 
 export async function policyHash(signal: AbortSignal) {

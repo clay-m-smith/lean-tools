@@ -11,6 +11,7 @@ import { bundleHash, canonical, type Bundle } from "../src/bundle-schema.ts"
 import { digest, environment } from "../src/environment.ts"
 import { compile } from "../src/sandbox.ts"
 import { LeanService } from "../src/service.ts"
+import { hashFile } from "../src/verify.ts"
 
 const code = "theorem identityN (n : Nat) : n = n := by rfl"
 const challenge = {targets:["identityN"], code:code.replace("rfl","sorry"), publish:true}
@@ -23,6 +24,46 @@ function change(bundle: Bundle, mutate: (b: Bundle)=>void) {
   b.bundleSha256 = bundleHash(b)
   return b
 }
+
+test("file hashing handles short reads, same-size changes and cancellation without sharing state", async t => {
+  const dir = await mkdtemp(join(scratch(),"hash-"))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const path = join(dir,"bytes")
+  const signal = new AbortController().signal
+  const bytes = Buffer.alloc(2 * 1024 * 1024 + 13, 0xa5)
+  bytes.fill(0x5a, 1024 * 1024)
+  for (const length of [0, 3, 1024 * 1024, bytes.length]) {
+    const data = bytes.subarray(0,length)
+    await writeFile(path,data)
+    assert.equal(await hashFile(path,signal),digest(data))
+  }
+  bytes[0] ^= 1
+  await writeFile(path,bytes)
+  assert.equal(await hashFile(path,signal),digest(bytes))
+
+  // Force a partial first read. Abort while a real read is outstanding
+  // and require closure before the rejection reaches the caller.
+  const controller = new AbortController()
+  const handle = await fs.open(path,"r")
+  const read = handle.read.bind(handle)
+  const reads = t.mock.method(handle,"read",(buffer:Buffer) => {
+    const pending = read(buffer,0,31,null)
+    controller.abort()
+    return pending
+  })
+  const mock = t.mock.method(fs,"open",async()=>handle)
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(hashFile(path,controller.signal),{name:"AbortError"})
+    assert.equal(reads.mock.callCount(),1)
+    assert.equal(handle.fd,-1)
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+    await handle.close()
+  }
+  await assert.rejects(hashFile(join(dir,"absent"),AbortSignal.abort()),{name:"AbortError"})
+})
 
 test("receipt-free replay binds portable inputs, not a self-asserted status or session", async t => {
   const issuer = new LeanService(process.cwd(), owners)

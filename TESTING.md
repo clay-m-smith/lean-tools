@@ -58,7 +58,13 @@ The 512-theorem median was 10% slower, though two of three pairs were faster. A 
 
 **Sizing, not a guarantee.** Three full-import Mathlib sessions in `R1/log` peaked at about 330 MiB anonymous for the interactive sandbox and 481 MiB for the largest verification stage. The application’s file-backed PSS peaked near 7.05 GiB, mostly common library pages. One simultaneous worker/compiler sample summed to 14.0 GiB RSS but only 7.4 GiB PSS. With the same imports and a single plugin instance, counting the file pages once, 15 × 481 MiB for sandbox-private data and 404 MiB of host anonymous memory gives roughly 14.5 GiB. This is a projection from observed tasks, not a stress test or a bound on arbitrary proofs, unrelated library trees or multiple servers. No production limits changed.
 
-### Native OpenCode restoration — 2026-12-16 UTC
+### Verifier memory
+
+`hashFile` reuses one read buffer per open file. It still reads every byte on each policy, export or project-file check. It does not cache a digest or change the proof policy. In five alternating pairs of fresh OpenCode servers running `verify` → `export_bundle` → `verify_bundle`, sampled **host process** private peak was 422 [408, 431] → 316 [316, 318] MiB. PSS-time fell from 1,324 [1,321, 1,334] to 1,152 [1,140, 1,188] MiB·s. Elapsed time was 3.70 [3.68, 3.74] → 3.59 [3.57, 3.71] s. Policy, export and bundle hashes matched in all ten runs.
+
+This is not a machine-wide peak guarantee. In the wider two-session control, median host private peak fell 468 → 343 MiB, but sample timing and overlapping exporters affected the whole process tree: median private peak rose 1,661 → 1,790 MiB while private memory-time fell 6,803 → 5,844 MiB·s. Local records: `C2-*` and `B2-*` under the same evidence directory. The two optimizations were measured separately against `4457050`; their savings should not be added.
+
+## Native OpenCode restoration — 2026-12-16 UTC
 
 The package entrypoints, lockfile and eight tool definitions match `6bf3d5c`. In addition to disk-backed host scratch, the verifier keeps two protections: failed private challenge builds do not quote the owner’s code, and a helper policy change during kernel execution invalidates the result before receipt issuance. An embedded public statement retains its build diagnostics but cannot confer owner trust.
 

@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { channel } from "node:diagnostics_channel"
 import { EventEmitter } from "node:events"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
-import { createServer } from "node:net"
+import { execFileSync } from "node:child_process"
 import { scratch } from "../src/scratch.ts"
 import { join } from "node:path"
 import { LeanService } from "../src/service.ts"
@@ -149,9 +149,10 @@ test("admissions are elaborated, not guessed from macro or local identifier spel
 })
 test("actually reproduce lean4#15226 on imports and reject the hidden dependency", async t => {
   const project = await mkdtemp(join(scratch(),"cycle-"))
+  t.after(()=>rm(project,{recursive:true,force:true}))
   const work = join(project,".lake/build/lib/lean")
   const s = new LeanService(project)
-  t.after(async()=>{await s.close(); await rm(project,{recursive:true,force:true})})
+  t.after(()=>s.close())
   await mkdir(work,{recursive:true})
   // Adapted from leanprover/lean4#15226, comment 7596955105. Unlike
   // Classical.choice, this axiom is deliberately outside the allowlist.
@@ -244,10 +245,10 @@ test("a worker launch without pipes and exhausted stream budgets fail locally", 
 
 test("project profile refuses nonregular library entries", async t => {
   const project = await mkdtemp(join(scratch(),"ipc-"))
+  t.after(()=>rm(project,{recursive:true,force:true}))
   const lib = join(project,".lake/build/lib/lean")
   await mkdir(lib,{recursive:true})
-  const server = createServer()
-  t.after(async()=>{server.close(); await rm(project,{recursive:true,force:true})})
-  await new Promise<void>((resolve,reject)=>server.on("error",reject).listen(join(lib,"socket"),resolve))
+  // A FIFO is nonregular without imposing the Unix socket path length limit.
+  execFileSync("mkfifo",[join(lib,"pipe")])
   assert.throws(()=>environment(project,"project"),/regular files/)
 })

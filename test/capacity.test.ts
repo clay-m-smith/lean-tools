@@ -97,7 +97,7 @@ test("an exited leader cannot hide the private memory of live threads", async t 
   const work = await mkdtemp(join(scratch(),"threads-"))
   t.after(()=>rm(work,{recursive:true,force:true}))
   execFileSync("cc",["-O2","-pthread","test/leader-exit.c","-o",join(work,"threads")],
-    {env:{...process.env,TMPDIR:work}})
+    {env:{...process.env,TMPDIR:work,TMP:work,TEMP:work}})
   const r = await run(environment(process.cwd(),"core"),["/work/threads"],
     new AbortController().signal,{work,privateBytes:4*1024**2})
   assert.equal(r.code,125)

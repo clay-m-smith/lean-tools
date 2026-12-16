@@ -7,10 +7,17 @@ mkdir -p .local/{home,logs}
 log() { printf '%s (+%ss) %s\n' "$(date -u +%FT%TZ)" "$SECONDS" "$*"; }
 log "Provisioning"
 if [[ ! -x "$ELAN_HOME/bin/elan" ]]; then
-  curl -fLsS https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o .local/elan.tar.gz
-  echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  .local/elan.tar.gz' | sha256sum -c -
-  tar -xzf .local/elan.tar.gz -C .local elan-init
-  .local/elan-init -y --default-toolchain none --no-modify-path
+  (
+    # A writable TMPDIR need not allow execution. Run the verified
+    # installer from a private directory on the installation filesystem.
+    installer=$(mktemp -d "$ROOT/.local/installer.XXXXXXXX")
+    trap 'rm -rf -- "$installer"' EXIT
+    cd "$build_tmp"
+    curl -fLsS https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
+    echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum -c -
+    tar -xzf elan.tar.gz -C "$installer" elan-init
+    "$installer/elan-init" -y --default-toolchain none --no-modify-path
+  )
 fi
 elan --version
 elan toolchain install "$(cat lean-toolchain)"
@@ -29,16 +36,16 @@ if ! lake exe cache get; then
   exit 1
 fi
 test -s .lake/build/lib/lean/Mathlib.olean
-lake env printenv LEAN_PATH > "$ROOT/.local/path.new"
+lake env printenv LEAN_PATH > "$build_tmp/path.new"
 # Plain lean never builds missing imports, even if a remote partial cache
 # produced the top-level olean.
-if ! LEAN_PATH="$(cat "$ROOT/.local/path.new")" lean --stdin <<<"import Mathlib"; then
+if ! LEAN_PATH="$(cat "$build_tmp/path.new")" lean --stdin <<<"import Mathlib"; then
   log "Incomplete Mathlib cache. Stopping; no source build."
   exit 1
 fi
-mv "$ROOT/.local/path.new" "$ROOT/.local/path"
+publish "$build_tmp/path.new" "$ROOT/.local/path"
 log "Cache ready"
 cd "$ROOT"
-bash scripts/helpers.sh
+PATH="$(dirname "$build_node"):$PATH" bash scripts/helpers.sh
 log "Verifier ready"
 du -sh "$ROOT"/.local/{elan,mathlib4,cache,home,bin}

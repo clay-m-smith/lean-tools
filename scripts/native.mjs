@@ -90,7 +90,7 @@ const env = {
   PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'),
   XDG_CONFIG_HOME: join(root, 'config'), XDG_CACHE_HOME: join(root, 'cache'),
   XDG_DATA_HOME: join(root, 'data'), XDG_STATE_HOME: join(root, 'state'),
-  XDG_RUNTIME_DIR: join(root, 'runtime'), TMPDIR: join(root, 'tmp'),
+  XDG_RUNTIME_DIR: join(root, 'runtime'), TMPDIR: join(root, 'tmp'), TMP: join(root, 'tmp'), TEMP: join(root, 'tmp'),
   OPENCODE_DISABLE_FREE_MODELS: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
   LEANSMOKE_API_KEY: key,
 };

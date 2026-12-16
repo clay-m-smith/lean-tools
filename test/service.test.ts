@@ -10,7 +10,7 @@ import { join } from "node:path"
 import { LeanService } from "../src/service.ts"
 import { digest, environment } from "../src/environment.ts"
 import { bundleHash } from "../src/bundle-schema.ts"
-import { compile, run, snapshot } from "../src/sandbox.ts"
+import { compile, finished, run, snapshot, spawnLean } from "../src/sandbox.ts"
 import { Transport } from "../src/transport.ts"
 
 const clean = "theorem keep (n : Nat) : n = n := by\n  rfl"
@@ -18,6 +18,30 @@ const trusted = {
   fixed: { code: "theorem keep (n : Nat) : n = n := by sorry", targets: ["keep"] },
   context: { code: "def bound : Nat := 2\ntheorem claim : bound = bound := by sorry", targets:["claim"] }
 }
+
+test("single-document search uses the worker environment, not a workspace index", async t => {
+  const child = spawnLean(environment(process.cwd(),"core"),
+    ["lean","--server","--plugin=/helpers/Search.so"],{protocol:true})
+  const exit = finished(child)
+  const rpc = new Transport(child,()=>{})
+  t.after(async()=>{rpc.dispose(); await exit})
+  const uri = "file:///work/Scratch.lean"
+  await rpc.request("initialize",{processId:null,rootUri:"file:///work",capabilities:{}})
+  rpc.notify("initialized",{})
+  // Wait for the watchdog's indexing task, not a guessed startup interval.
+  await rpc.request("$/lean/waitForILeans",{})
+  assert.deepEqual(await rpc.request("workspace/symbol",{query:"Nat.add_comm"}),[])
+  const text = "import Lean\ntheorem localName : True := trivial"
+  rpc.notify("textDocument/didOpen",{
+    textDocument:{uri,version:1,languageId:"lean4",text},dependencyBuildMode:"never"
+  })
+  await rpc.request("textDocument/waitForDiagnostics",{uri,version:1})
+  for (const query of ["Nat.add_comm","localName"]) {
+    const result = await rpc.request<{hits:{name:string}[]}>("$/leanTools/search",
+      {textDocument:{uri},query,mode:"exact",offset:0,count:1})
+    assert.equal(result.hits[0]?.name,query)
+  }
+})
 
 test("overlapping branches and delayed position queries use the original revision", async t => {
   const s = new LeanService(process.cwd())

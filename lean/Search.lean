@@ -4,6 +4,15 @@ open Lean Lsp Server RequestM
 
 namespace LeanTools.Search
 
+-- The watchdog normally indexes every .ilean in the search path for
+-- workspace references. We only ask it to manage one document. The actual
+-- worker loads this plugin separately and needs its full import path.
+initialize do
+  if (← IO.getEnv "LEAN_TOOLS_SINGLE_DOCUMENT") == some "1" then
+    let args := (← IO.FS.readFile "/proc/self/cmdline").splitOn "\x00"
+    if args[1]? == some "--server" then
+      Lean.searchPathRef.set []
+
 -- A request over the final snapshot, not a command appended to the user's
 -- buffer. Queries never alter diagnostics or re-elaborate the document.
 structure Query where

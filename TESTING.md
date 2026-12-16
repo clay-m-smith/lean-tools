@@ -1,4 +1,4 @@
-# Lean Tools — local acceptance record, 2026-12-13
+# Lean Tools — local acceptance records
 
 **Recommended for supervised use in trusted projects, not blanket unattended access.** Keep `lean_*` actions, including `lean_export_bundle` and `lean_verify_bundle`, behind explicit project-scoped rules. The integration tests use OpenCode's actual `execute` path without registering the plugin globally.
 
@@ -27,9 +27,31 @@ npm run recovery     # pathological proofs and worker crashes
 npm run soak         # six sessions, four profiles and a module rebuild
 ```
 
-`native` and `bench` use `opencode --standalone`. The other drivers use an authenticated loopback `opencode serve` and check for OpenCode 2.5.1. They use disposable HOME/XDG/project directories, not the user's service or permissions. The harness scripts only the model response on loopback and reads the `execute` result back from OpenCode session context. These five drivers need neither an external model nor the `radar-ai` checkout. Watchdogs stop a stuck harness; proof acceptance has no elapsed-time gate. Runtime scratch and test fixtures use `os.tmpdir()`; choose a private `TMPDIR` with space for concurrent exports. Only provisioning and explicit helper rebuilds need to write the installation. Older records under `accepted/` or `binding/` refer to `.local/logs/simplify-v1/`, not the bundle run.
+`native` and `bench` use `opencode --standalone`. The other drivers use an authenticated loopback `opencode serve` and check for OpenCode 2.5.1. They use disposable HOME/XDG/project directories, not the user's service or permissions. The harness scripts only the model response on loopback and reads the `execute` result back from OpenCode session context. These five drivers need neither an external model nor the `radar-ai` checkout. Watchdogs stop a stuck harness; proof acceptance has no elapsed-time gate. Older records under `accepted/` or `binding/` refer to `.local/logs/simplify-v1/`, not the bundle run.
+
+## Scratch and sandbox limits
+
+**Host scratch stays on disk.** Native OpenCode, builds and tests use [the same selector](src/scratch.ts). An absolute, writable `TMPDIR` on disk wins. A missing, relative, inaccessible, tmpfs or ramfs location falls back to the plugin checkout’s `.local/scratch/` (owner only, 0700), not the caller’s project or host `/tmp`. An unsafe fallback fails closed. The plugin does not change OpenCode’s environment. Each audit, witness, library snapshot, build and fixture gets a private child directory. Normal completion, exceptions and cancellation release owned intermediates. A hard kill of the **host** can bypass cleanup; never sweep another session’s directories. Keep evidence separately under `.local/logs/`. Git ignores both locations via `.local/`.
+
+**Sandbox memory is separate.** Bubblewrap never mounts the host’s `/tmp` into Lean. A fresh compiler needs a temporary module filename and a rename. It writes in its own size-limited `/tmp` and streams the artifact to the host; it has no writable host directory. Native verifier processes get two writable memory mounts (`/tmp`, `/dev/shm`) and a read-only `/work`. Interactive workers mount all three read-only. These private mounts disappear with the sandbox, including on crash and interruption.
+
+**The upper bound is substantial, not preallocated.** [Capacity](src/capacity.ts) gives one loaded plugin instance `N = max(2, min(available CPUs, floor(initial available bytes / 4 GiB)))` slots. Each [mount](src/sandbox.ts) gets `floor(min(initial, current available bytes) / (12 × N))` bytes, rounded up to a page. The two writable mounts together can therefore use about **one sixth of initial available memory** across all native slots. A low-level test without a work directory can have three writable mounts (one quarter); native verifications always supply `/work`. These are file-data ceilings, not limits on total process memory or on multiple plugin instances combined.
+
+On this 62.57 GiB, 32-CPU host with 4 KiB pages, at most 15 slots are possible. At that maximum, each mount is about 356 MiB, or 712 MiB per verifier and **10.43 GiB total**. With fewer slots configured at startup, a single mount can reach 512 MiB, or 1 GiB per verifier. In a nine-slot probe, each writable mount was about 368 MiB. Mount namespace IDs disappeared after success, forced child crash and cancellation. A possible tighter limit, **not applied**, is 64 MiB per mount (1.875 GiB across 15 native verifiers); large modules would need qualification before changing it.
+
+### Native OpenCode restoration — 2026-12-16 UTC
+
+The package entrypoints, lockfile and eight tool definitions match `6bf3d5c`. In addition to disk-backed host scratch, the verifier keeps two protections: failed private challenge builds do not quote the owner’s code, and a helper policy change during kernel execution invalidates the result before receipt issuance. An embedded public statement retains its build diagnostics but cannot confer owner trust.
+
+`npm run typecheck`, `npm test` (49 original cases plus two new regressions, **51/51**) and `npm run permissions` (23 invalid calls rejected before prompting) passed. The test processes ran in isolated PID and mount namespaces with the host’s `/tmp` hidden by an empty, read-only directory. The only writable host test area was a private Btrfs child under `.local/scratch/`. No machine-wide free-space delta is assumed to belong to the tests.
+
+Three real OpenCode 2.5.1 server runs used the offline scripted provider. Each ran `check` → `verify` → `export_bundle`, removed the session, then ran `verify_bundle` on the JSON in a new session. All three matched the owner challenge, both kernels and export digest. With `TMPDIR` unset, the core proof and witness used the fallback. With a tmpfs `TMPDIR`, the project run used the fallback for audits and 13 library snapshots. Mathlib honored an explicit disk directory. No owned processes, zombies or test scratch remained. A separate offline installer and helper build exercised a `noexec` scratch mount, an interrupted publication copy and failure cleanup without replacing the live installation.
+
+Local evidence: `.local/logs/native-restore.xTvepBol/` (`inputs2.sha256`, `suite2.*`, `unset3.*`, `ram3.*`, `explicit3.*`, `mounts2.*`, `permissions.*`, `bootstrap2.*`). These are local checks only. The consumer integration below is the historical December 13 run, not a rerun on the restored tree.
 
 ## Proof bundles
+
+The proof bundle implementation, tests and documentation were committed as `6bf3d5c317f9903b60b36205008c7dd6ee33b0fc`. The December 13 results below describe that work, not a new run against the current consumer repositories.
 
 The two new Code Mode tools exchange **objects**, not paths. The caller persists the result with an authorized file tool or application, e.g. `JSON.stringify(bundle, null, 2) + "\n"` in a Git-tracked file. Parse that file before replay. Neither tool follows a path in a bundle, runs Lake, downloads dependencies or commits anything.
 
@@ -74,7 +96,7 @@ The witness gets its own compilation, admission scan, exported-graph audit and b
 
 ### Live three-way check
 
-This optional driver needs read access to the named source and two other local projects. Supply a **new** output directory outside those repositories. It starts three separate private OpenCode servers, terminates each before the next, writes and rereads the JSON, and runs the consumers without changing their checkouts.
+This optional driver needs read access to the named source and two other local projects. Supply a **new** directory under this checkout’s disk-backed `.local/logs/`, outside the consumer repositories. It starts three separate private OpenCode servers, terminates each before the next, writes and rereads the JSON, and runs the consumers without changing their checkouts.
 
 ```sh
 node scripts/interop.mjs "$RADAR_AI/air_mover/stage_b/Bayes.lean" \
@@ -91,7 +113,7 @@ The script submits the full file, targets `StageB.change` against a separately s
 
 ### Final bundle run — 2026-12-13
 
-**Passed in order, 23:40:50–23:54:05 UTC (13 min 15 s).** The working tree was based on `edbe19dd39edc3a545870a5733c2a0ec1438640e`. The local evidence root is `/tmp/opencode/lean-bundles-PBVsUsOH/`. `gauntlet4/order` records start and finish times to the second; the times below are wall-clock differences including startup. Test scratch was a private, ignored `.scratch/` on the project disk, removed after the run. The installation was not rebuilt. All ten helper manifest entries matched.
+**Passed in order, 23:40:50–23:54:05 UTC (13 min 15 s).** The working tree was based on `edbe19dd39edc3a545870a5733c2a0ec1438640e`. The local evidence archive is `.local/logs/lean-bundles-PBVsUsOH/`. `gauntlet4/order` records start and finish times to the second; the times below are wall-clock differences including startup. Test scratch was a private, ignored `.scratch/` on the project disk, removed after the run. The installation was not rebuilt. All ten helper manifest entries matched.
 
 | Step | Seconds | Result |
 | --- | ---: | --- |
@@ -121,7 +143,15 @@ Research Factory reproduced the canonical digest, also identical to `live3` desp
 | `gauntlet4/inputs.sha256` (50 inputs, including README, excluding this report) | `57bf3b69fae028e0cb17c17dc401e277086d549c6f733e3f27085f1af2208d39` |
 | `gauntlet4/results.sha256` (logs, order, README program, two JSON files) | `84138c6a217f68010b229731310fbd28ade3478f1a7fd9a62d6140e62a478c59` |
 
-Run `sha256sum -c /tmp/opencode/lean-bundles-PBVsUsOH/gauntlet4/{inputs,results}.sha256` from the original checkout to verify the local record. Test receipts in `/home/csmith/projects/lean-tools`: `r_3a183cf2ba803e3d_3c7b19434d2b0701474dd82a` (focused checks including permission controls, freshness and RF parity) and `r_3a183cf2ba803e3d_2c7b348453f02ba8af57ec7b` (final run reconciliation, live proof and protected inputs). These are **test** receipts, not required by Lean.
+The disk copy retains the original manifests unchanged. Check their digests against the table above, then rebase the old absolute output paths **in the stream only**. The input manifest describes `6bf3d5c`, not later changes. From the plugin checkout:
+
+```sh
+archive=.local/logs/lean-bundles-PBVsUsOH
+sha256sum "$archive"/gauntlet4/{inputs,results}.sha256
+(cd "$archive" && sed 's|  .*/lean-bundles-PBVsUsOH/|  |' gauntlet4/results.sha256 | sha256sum -c -)
+```
+
+Test receipts in `/home/csmith/projects/lean-tools`: `r_3a183cf2ba803e3d_3c7b19434d2b0701474dd82a` (focused checks including permission controls, freshness and RF parity) and `r_3a183cf2ba803e3d_2c7b348453f02ba8af57ec7b` (final run reconciliation, live proof and protected inputs). These are **test** receipts, not required by Lean.
 
 #### Timing and resource observations
 
@@ -161,7 +191,7 @@ The [process monitor](scripts/metrics.mjs) observed 1,663 descendant identities 
 
 ### Bundle failures found and retested
 
-Earlier attempts and diagnostics are retained separately under the same evidence root, outside the repository. They are not runtime inputs.
+Earlier attempts and diagnostics are retained separately in the same ignored archive. They are not runtime inputs.
 
 | Observed failure | Correction and check |
 | --- | --- |
@@ -180,7 +210,7 @@ Fresh GPT-6.3 Astra `#max` reviewers examined the integrated code, then the fina
 ```text
 STATUS: complete
 BASELINE: edbe19dd39edc3a545870a5733c2a0ec1438640e; new bundle files absent
-CURRENT: uncommitted; gauntlet3/inputs.sha256 → gauntlet4/inputs.sha256
+CURRENT: reviewed inputs gauntlet3/inputs.sha256 → gauntlet4/inputs.sha256; final version committed as 6bf3d5c
 INCLUDED_PATHS:
 - src/environment.ts, src/lsp.ts, src/sandbox.ts, src/server.ts, src/service.ts, src/verify.ts
 - src/bundle.ts, src/bundle-schema.ts, lean/Witness.lean
@@ -219,7 +249,7 @@ GAPS: none for component review; the public client rather than the visual TUI ex
 
 ### Bundle production wiring audit
 
-The independent Astra `#max` auditor traced the uncommitted code and reviewed the final run evidence. The lead checked the cited paths, ran the integrations and verified the two manifests. The model was scripted; the OpenCode plugin, sandboxes, proof checkers and consumers were real.
+The independent Astra `#max` auditor traced the code later committed as `6bf3d5c` and reviewed the final run evidence. The lead checked the cited paths, ran the integrations and verified the two manifests. The model was scripted; the OpenCode plugin, sandboxes, proof checkers and consumers were real.
 
 ```text
 STATUS: pass
@@ -408,7 +438,7 @@ In a separate native check, a session acquired original and cleaned revisions an
 
 ## December 13 simplification checks and review (before bundles)
 
-Base: `11a5c70051335d71df8ea3fb14041ec5ba5bf642`. The implementation and tests are working-tree changes, not part of that commit. `TMPDIR="$PWD/.local" bash scripts/helpers.sh` rebuilt the helpers. All ten entries in `.local/helpers.sha256` passed. The run manifest separately includes both interactive plugins.
+Base: `11a5c70051335d71df8ea3fb14041ec5ba5bf642`. The implementation and tests were subsequently committed as `edbe19d`. `TMPDIR="$PWD/.local" bash scripts/helpers.sh` rebuilt the helpers. All ten entries in `.local/helpers.sha256` passed. The run manifest separately includes both interactive plugins.
 
 `npm run typecheck`, `npm test` (30 passed, none skipped or cancelled) and the five drivers above passed in order. The [README example](README.md#code-mode) ran through native Code Mode: `audited`, both kernels, no holes, no challenge and a rendered comparison for the `by positivity` solution. After strengthening the receipt/source assertions in **only** `test/battle.js` and `test/workflow.ts`, we reran typecheck, `native` and `soak`. The product and other test inputs were unchanged. The tables use these last runs where applicable.
 
@@ -478,22 +508,3 @@ The baseline soak ran separately and exited successfully. Its raw result has SHA
 - Idle workers can be evicted; revisions and receipts remain in session memory until retirement. Long sessions can retain increasing amounts of source and evidence. The queue and sampled guard are not OS-wide CPU, process or memory limits. A nonterminating call retaining both pipes can require interruption.
 - Lean runs without access to the host network or home. Host mounts are read-only. Unlike interactive workers, fresh compiler processes have private writable temporary storage for module artifacts. The PID guard samples anonymous memory and swap, not large shared library mappings.
 - Approvals used the real server and public client, not visual TUI interaction. Each `lean_<operation>` checks the canonical project directory, not the proof text. OpenCode's default policy can allow new actions. Set explicit [V2 permission rules](https://opencode.ai/docs/permissions) for `lean_*`, using `ask` or `deny` outside trusted projects. The tests require no changes to global configuration, shell startup or default toolchains.
-
-## Local MCP and scratch checks
-
-Run `npm test` for the combined suite or `node --test test/mcp.test.ts`
-for the stdio contract. The latter launches real child processes, swaps a
-project directory, checks fresh sessions, alters proof documents and kills
-each independent kernel in turn. Its failure injection uses a test-only
-Node preload. It checks cancellation, SIGTERM and EOF cleanup. For the
-OpenCode integration, run `node scripts/native.mjs test/smoke.js` and
-`npm run permissions` using the offline scripted provider.
-
-Host audits, witnesses, library snapshots and fixtures use an explicit
-absolute disk-backed `TMPDIR` or fall back to `.local/scratch` in the
-installation. Linux tmpfs and ramfs are refused for host scratch. Build
-scripts isolate compiler intermediates in temporary directories under
-`.local` and clean them on exit. Bubblewrap keeps its private size-limited
-memory mounts so the compiler cannot write directly to the host. Resource
-limits apply per process. Forced termination with SIGKILL can leave host
-scratch behind.

@@ -212,7 +212,9 @@ export async function verifyBundle(project: string, challenges: Challenges, bund
       const {id, targets, challengeCode} = e.challenge
       const owner = Object.hasOwn(challenges, id) ? challenges[id] : undefined
       if (!owner && !challengeCode) throw Error("Missing trusted challenge or published challenge code")
-      const spec = owner ?? {profile:t.profile, imports:t.imports, code:challengeCode!, targets}
+      // Only a configured owner can have private build diagnostics. The
+      // fallback statement is already public, but still has no owner trust.
+      const spec = owner ?? {profile:t.profile, imports:t.imports, code:challengeCode!, targets, publish:true}
       const ref = await reference(project, id, spec, rev, inputs)
       same(challengeIdentity(ref.portable), challengeIdentity(e.challenge), "challenge")
       liveDigest = ref.liveDigest

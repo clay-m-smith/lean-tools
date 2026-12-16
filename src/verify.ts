@@ -28,7 +28,7 @@ export type Evidence = {
 
 export async function hashFile(path: string, signal: AbortSignal) {
   const hash = createHash("sha256")
-  for await (const chunk of createReadStream(path, {signal, highWaterMark:1024 * 1024})) hash.update(chunk)
+  for await (const chunk of createReadStream(path, {signal})) hash.update(chunk)
   return hash.digest("hex")
 }
 

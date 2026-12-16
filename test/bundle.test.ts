@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module"
 import { scratch } from "../src/scratch.ts"
 import { join } from "node:path"
 import test from "node:test"
-import { bundleHash, type Bundle } from "../src/bundle-schema.ts"
+import { bundleHash, canonical, type Bundle } from "../src/bundle-schema.ts"
 import { digest, environment } from "../src/environment.ts"
 import { compile } from "../src/sandbox.ts"
 import { LeanService } from "../src/service.ts"
@@ -109,6 +109,37 @@ test("early failures are exportable without proof authority", async t => {
   assert.ok(broken.readability.blocked.length)
 })
 
+test("private challenge build errors are redacted from native verification and export", async t => {
+  const marker = "privateOwnerIdentifier935"
+  const brokenContract = code.replace("rfl",`exact ${marker}`)
+  const privateOwner = new LeanService(process.cwd(), {identity:{...challenge, publish:false,
+    code:brokenContract}})
+  t.after(()=>privateOwner.close())
+  const request = {code,challenge:"identity"}
+  const live = await privateOwner.verify(request)
+  const saved = await privateOwner.export_bundle(request)
+  for (const result of [live,saved]) {
+    const e = "evidence" in result ? result.evidence : result
+    assert.equal(e.status,"incomplete")
+    assert.match(e.diagnostics.join(" "),/Private owner challenge failed to build/)
+    assert.ok(!JSON.stringify(result).includes(marker))
+  }
+
+  // A malformed public statement in a self-consistently rehashed document
+  // has no private owner. Replay should return the actual build error.
+  const issuer = new LeanService(process.cwd(), owners)
+  const reader = new LeanService(process.cwd())
+  t.after(()=>Promise.all([issuer.close(),reader.close()]))
+  const embedded = change(await issuer.export_bundle(request), b => {
+    const c = b.evidence.challenge!
+    c.challengeCode = brokenContract
+    c.challengeCodeSha256 = digest(c.challengeCode)
+    const {id, targets, challengeCodeSha256} = c
+    c.digest = digest(canonical({id,targets,challengeCodeSha256,environmentId:b.toolchain.environmentId}))
+  })
+  await assert.rejects(reader.verify_bundle({bundle:embedded}), new RegExp(marker))
+})
+
 test("source bytes survive normalization, live handle reuse and replay", async t => {
   const raw = "-- exact \ufffd\r\r\n"+code+"\r\n"
   const s = new LeanService(process.cwd())
@@ -126,7 +157,7 @@ test("source bytes survive normalization, live handle reuse and replay", async t
   assert.equal((await s.verify_bundle({bundle:b})).exportHash,proof.exportHash)
 })
 
-test("replay rechecks the helper policy and Mathlib pin after the kernels finish", async t => {
+test("verification and replay recheck the helper policy and Mathlib pin after the kernels finish", async t => {
   const s = new LeanService(process.cwd())
   t.after(()=>s.close())
   const bundle = await s.export_bundle({code,profile:"project"})
